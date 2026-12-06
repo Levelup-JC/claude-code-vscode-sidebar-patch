@@ -788,6 +788,8 @@ def patch_webview_group_push(text: str) -> str:
 
 def patch_host_group_schema(text: str) -> str:
     """Keep parentId when the group list is parsed and saved."""
+    if "let gidsnew Set" in text:
+        return text.replace("let gidsnew Set", "let gids=new Set", 1)
     if "if(pp)t[t.length-1].parentId=pp;" in text:
         return text
     if "parentId:pp" in text and "if(pp)" not in text:
