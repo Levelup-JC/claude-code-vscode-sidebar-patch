@@ -456,11 +456,20 @@ def webview_helpers(d: dict[str, str]) -> str:
     menust = d["menustate"]
     over, leave, drop, dropobj = d["over"], d["leave"], d["drop"], d["dropobj"]
     if dropobj:
+        # The header component spreads exactly one prop, `drop`, onto the
+        # button. Sibling onDragOver/onDrop props are not in its signature,
+        # so they never become listeners. The upstream object only knows the
+        # session mime type: its onDragOver returns without preventDefault
+        # for a group drag, and the browser then cancels the drop. Fold our
+        # handlers into the same object, ahead of the spread, and stop the
+        # event so it never reaches the wrapper div.
         session_drag = (
-            f"onDragOver:(He)=>{{if(gDragState.drag){{gOver(He,{grp}.id);return}}}},"
-            f"onDragLeave:(He)=>{{if(gDragState.drag){{gLeave(He,{grp}.id);return}}}},"
-            f"onDrop:(He)=>{{if(gDragState.drag){{gDrop(He,{grp}.id);return}}}},"
-            f"drop:{dropobj}({{kind:\"group\",groupId:{grp}.id}}),"
+            f"drop:{{onDragOver:(He)=>{{if(gDragState.drag){{gOver(He,{grp}.id);return}}"
+            f"{dropobj}({{kind:\"group\",groupId:{grp}.id}}).onDragOver(He)}},"
+            f"onDragLeave:(He)=>{{if(gDragState.drag){{gLeave(He,{grp}.id);return}}"
+            f"{dropobj}({{kind:\"group\",groupId:{grp}.id}}).onDragLeave(He)}},"
+            f"onDrop:(He)=>{{if(gDragState.drag){{gDrop(He,{grp}.id);return}}"
+            f"{dropobj}({{kind:\"group\",groupId:{grp}.id}}).onDrop(He)}}}},"
         )
     else:
         session_drag = (
@@ -484,7 +493,9 @@ def webview_helpers(d: dict[str, str]) -> str:
         f"grp=({groups}||[]).find((x)=>x.id===gid);"
         'ue.dataTransfer.setData("application/x-claude-code-group",nonce),ue.dataTransfer.effectAllowed="move",'
         f'gDragState.drag={{nonce,id:gid}},gDragState.skip=!0,{ghost}(ue.dataTransfer,grp?.name??"Group")}}'
-        "function gOver(ue,gid){let d=gDragState.drag;"
+        + ("try{window.gStart=gStart,window.gOver=gOver,window.gDrop=gDrop}catch(e){}"
+           if os.environ.get("REAPPLY_PROBE") == "1" else "")
+        + "function gOver(ue,gid){let d=gDragState.drag;"
         'if(!d||d.id===gid||!ue.dataTransfer.types.includes("application/x-claude-code-group"))return;'
         "ue.preventDefault(),ue.stopPropagation(),ue.dataTransfer.dropEffect=\"move\";"
         "gMark(ue.currentTarget,gZone(ue.currentTarget,ue.clientY,gid))}"
@@ -518,11 +529,23 @@ def webview_helpers(d: dict[str, str]) -> str:
         f"gActivity:gTone([...{itm},...extra])}})}}"
         f"function gRows(rows){{let top=rows.filter(({{group:gGrp}})=>!gGrp.parentId||!rows.some((r)=>r.group.id===gGrp.parentId)),"
         "kids=(id)=>rows.filter(({group:gGrp})=>gGrp.parentId===id);"
+        # The wrapper div is what the header's drag events bubble to. The stock
+        # handler on it refuses anything that is not a session drag and, by
+        # not calling preventDefault, makes the browser cancel our drop.
+        # Swallow the bubble here. The header already stopped propagation;
+        # this covers a drop that lands on the wrapper itself.
         f"return top.map(({{group:{grp},items:{itm}}})=>{{let ch=kids({grp}.id),extra=ch.flatMap((c)=>c.items);"
-        f"return {ff}({fs},{{children:[gHead({grp},{itm},extra),!{grp}.collapsed&&{ff}(\"div\",{{className:\"group-nest\",children:["
-        f"ch.map(({{group:gKid,items:gItm}})=>{ff}({fs},{{children:[gHead(gKid,gItm,[]),"
+        f"return {ff}({fs},{{onDragOver:(He)=>{{if(gDragState.drag)He.preventDefault(),He.stopPropagation()}},"
+        f"onDrop:(He)=>{{if(gDragState.drag)He.preventDefault(),He.stopPropagation()}},"
+        f"children:[gHead({grp},{itm},extra),!{grp}.collapsed&&{ff}(\"div\",{{className:\"group-nest\","
+        f"onDragOver:(He)=>{{if(gDragState.drag)He.preventDefault(),He.stopPropagation()}},"
+        f"onDrop:(He)=>{{if(gDragState.drag)He.preventDefault(),He.stopPropagation()}},children:["
+        f"ch.map(({{group:gKid,items:gItm}})=>{ff}({fs},{{onDragOver:(He)=>{{if(gDragState.drag)He.preventDefault(),He.stopPropagation()}},"
+        f"onDrop:(He)=>{{if(gDragState.drag)He.preventDefault(),He.stopPropagation()}},"
+        f"children:[gHead(gKid,gItm,[]),"
         f"!gKid.collapsed&&{ff}(\"div\",{{className:\"group-nest\",children:gItm.map({row})}})]}},gKid.id)),"
         f"{itm}.map({row})]}})]}},{grp}.id)}})}}"
+
         f"function gNestMenu(g){{let rows={groups}||[],items=[];if(!{updater})return items;"
         "let hasKids=rows.some((r)=>r.parentId===g.id);"
         'if(g.parentId)items.push({label:"移到顶层",separatorBefore:!0,'
@@ -530,7 +553,9 @@ def webview_helpers(d: dict[str, str]) -> str:
         "if(!hasKids)for(let t of rows){if(t.id===g.id||t.parentId||t.id===g.parentId)continue;"
         'items.push({label:`放入「${t.name}」`,separatorBefore:items.length===0,'
         f"onSelect:()=>{{let c={groups}||[];{updater}(c.map((r)=>r.id===g.id?{{...r,parentId:t.id}}:r))}}}})}}"
-        "return items}"
+        + ("try{window.__gMenu=items.map((x)=>x.label)}catch(e){}"
+           if os.environ.get("REAPPLY_PROBE") == "1" else "")
+        + "return items}"
     )
 
 
@@ -1373,6 +1398,7 @@ def verify_in_sandbox(ext: Path | None = None) -> int:
         shutil.rmtree(data)
     work = SANDBOX / "work"
     work.mkdir(parents=True, exist_ok=True)
+    sessions = _seed_sessions(work)
     copy = sandbox_copy(ext)
     saved = sys.argv
     sys.argv = [saved[0], "--ext-dir", str(copy)]
@@ -1397,7 +1423,7 @@ def verify_in_sandbox(ext: Path | None = None) -> int:
     _launch(code, data, work, port, log)
     _wait_for(data / "User/globalStorage/state.vscdb", 60)
     stop_sandbox()
-    _seed_groups(data, work)
+    _seed_groups(data, work, sessions)
     proc = subprocess.Popen(
         [code, "--user-data-dir", str(data), "--extensions-dir", str(SANDBOX / "ext"),
          "--new-window", str(work), f"--remote-debugging-port={port}"],
@@ -1409,6 +1435,7 @@ def verify_in_sandbox(ext: Path | None = None) -> int:
         stop_sandbox()
         if _alive(proc.pid):
             proc.kill()
+        _drop_sessions(work)
     print(verdict)
     return 0 if verdict.startswith("PASS") else 1
 
@@ -1433,7 +1460,65 @@ def _wait_for(path: Path, seconds: int) -> None:
 EXT_ID = "Anthropic" + ".claude-code"
 
 
-def _seed_groups(data: Path, work: Path) -> None:
+def _seed_sessions(work: Path) -> list[str]:
+    """Three throwaway transcripts so the session list is not empty.
+
+    The list renderer draws groups only when real sessions exist. The
+    directory name is the project path with every non-alphanumeric
+    character turned into a dash, which is how the extension maps a
+    folder to ~/.claude/projects. Each file is a minimal jsonl the list
+    reader accepts: one user turn, one assistant turn, a custom title.
+    The directory is removed again at the end of the run.
+    """
+    import uuid
+
+    # macOS resolves /tmp to /private/tmp, and the extension keys the
+    # transcript directory on the resolved path.
+    resolved = Path(os.path.realpath(work))
+    name = "".join(ch if ch.isalnum() else "-" for ch in str(resolved))
+    folder = Path.home() / ".claude" / "projects" / name
+    if folder.exists():
+        raise SystemExit(f"refusing to write sessions into an existing dir: {folder}")
+    folder.mkdir(parents=True)
+    ids = []
+    for title in ("Nest A", "Nest B", "Nest C"):
+        sid = str(uuid.uuid4())
+        ids.append(sid)
+        stamp = "2026-12-06T00:00:00.000Z"
+        user = str(uuid.uuid4())
+        reply = str(uuid.uuid4())
+        rows = [
+            {"type": "user", "sessionId": sid, "uuid": user, "parentUuid": None,
+             "timestamp": stamp, "cwd": str(work), "isSidechain": False,
+             "message": {"role": "user", "content": title}},
+            {"type": "assistant", "sessionId": sid, "uuid": reply, "parentUuid": user,
+             "timestamp": stamp, "cwd": str(work), "isSidechain": False,
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}],
+                          "stop_reason": "end_turn"}},
+            {"type": "custom-title", "sessionId": sid, "customTitle": title},
+        ]
+        (folder / f"{sid}.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+    return ids
+
+
+def _drop_sessions(work: Path) -> None:
+    """Remove only the transcript dir this run created."""
+    # macOS resolves /tmp to /private/tmp, and the extension keys the
+    # transcript directory on the resolved path.
+    resolved = Path(os.path.realpath(work))
+    name = "".join(ch if ch.isalnum() else "-" for ch in str(resolved))
+    folder = Path.home() / ".claude" / "projects" / name
+    if folder.name != name or "-vsc-test-work" not in name:
+        print(f"keeping sessions, path looks wrong: {folder}")
+        return
+    if folder.is_dir() and all(p.suffix == ".jsonl" for p in folder.iterdir()):
+        shutil.rmtree(folder)
+        print(f"removed {folder}")
+
+
+def _seed_groups(data: Path, work: Path, sessions: list[str] | None = None) -> None:
     """Two groups, one nested, in the sandbox globalState only.
 
     The key is the one the extension reads, scoped to this throwaway folder.
@@ -1445,10 +1530,13 @@ def _seed_groups(data: Path, work: Path) -> None:
     if not db.exists():
         print("sandbox has no state.vscdb; group rows cannot be seeded")
         return
+    held = (sessions or [])[:1]
     groups = [
-        {"id": "g-parent", "name": "PatchParent", "collapsed": False, "sessionIds": []},
+        {"id": "g-parent", "name": "PatchParent", "collapsed": False, "sessionIds": held},
         {"id": "g-child", "name": "PatchChild", "collapsed": False,
          "sessionIds": [], "parentId": "g-parent"},
+        {"id": "g-other", "name": "PatchOther", "collapsed": False,
+         "sessionIds": (sessions or [])[1:2]},
     ]
     con = sqlite3.connect(db)
     try:
@@ -1456,7 +1544,8 @@ def _seed_groups(data: Path, work: Path) -> None:
             "SELECT value FROM ItemTable WHERE key=?", (EXT_ID,)
         ).fetchone()
         state = json.loads(row[0]) if row else {}
-        state["sessionGroups:" + str(work)] = groups
+        # The window reports the resolved path, so the key has to match it.
+        state["sessionGroups:" + os.path.realpath(work)] = groups
         blob = json.dumps(state)
         if row:
             con.execute("UPDATE ItemTable SET value=? WHERE key=?", (blob, EXT_ID))
@@ -1518,6 +1607,7 @@ def _probe_sandbox(port: int, data: Path) -> str:
     errors = []
     probe = None
     rendered = False
+    group_frame = None
     if not frames:
         errors.append("claude webview iframe not found")
     for frame in frames:
@@ -1527,6 +1617,8 @@ def _probe_sandbox(port: int, data: Path) -> str:
             errors.append("webview exception: " + caught["exceptions"][0][:300])
         dom = caught.get("dom") or {}
         rendered = rendered or bool(dom.get("rendered"))
+        if dom.get("groups"):
+            group_frame = frame["webSocketDebuggerUrl"]
         if dom.get("probe"):
             probe = dom["probe"]
     if frames and not rendered:
@@ -1544,6 +1636,28 @@ def _probe_sandbox(port: int, data: Path) -> str:
             errors.append("nested group did not render")
         if bits.count("draggable") < 1:
             errors.append("group header is not draggable")
+    # The session list is inside the webview iframe. The workbench page
+    # cannot read that document, so the drag runs in the frame that
+    # already showed the group headers.
+    shots = os.environ.get("REAPPLY_SHOTS")
+    if group_frame and shots:
+        _shoot(page["webSocketDebuggerUrl"], Path(shots) / "groups-before.png")
+    drag = _drag_check(group_frame) if group_frame else None
+    print(f"drag {drag}")
+    if group_frame and shots:
+        _shoot(page["webSocketDebuggerUrl"], Path(shots) / "groups-after.png")
+    if not drag:
+        errors.append("group drag check did not run")
+    elif drag.get("error"):
+        errors.append("group drag threw: " + str(drag["error"])[:300])
+    else:
+        for key in ("nest", "reorder", "lift"):
+            if not drag.get(key):
+                errors.append(f"group drag {key} did not change parentId")
+        if not drag.get("menu"):
+            errors.append("group context menu has no nest items")
+        if not drag.get("menuTop"):
+            errors.append("nested group menu has no move-to-top item")
     host_log = _newest(data / "logs", "exthost.log")
     if host_log is None or EXT_ID not in host_log.read_text(errors="replace"):
         errors.append("extension host never activated anthropic.claude-code")
@@ -1569,6 +1683,146 @@ DOM_PROBE = (
     "probe:f.contentWindow.__groupProbe||null,"
     "text:d.body.innerText.slice(0,160)};})()"
 )
+
+
+DRAG_JS = r'''
+(() => {
+  const docs = [];
+  const walk = (d) => {
+    if (!d) return;
+    docs.push(d);
+    for (const f of d.querySelectorAll('iframe')) {
+      try { walk(f.contentDocument); } catch (e) {}
+    }
+  };
+  walk(document);
+  const doc = docs.find((d) => d.querySelector('[class*=groupHeader]'));
+  if (!doc) return {error: 'no group headers'};
+  const heads = [...doc.querySelectorAll('[class*=groupHeader]')];
+  const byName = {};
+  for (const h of heads) {
+    const n = h.querySelector('[class*=groupName]');
+    if (n) byName[n.textContent.trim()] = h;
+  }
+  const need = ['PatchOther', 'PatchParent', 'PatchChild'];
+  if (need.some((k) => !byName[k])) return {error: 'missing ' + Object.keys(byName).join(',')};
+  const out = {names: Object.keys(byName), steps: [], marks: []};
+  // A dispatched dragstart never runs the browser's default action, so
+  // setData inside the handler is a no-op and the drop handler rejects
+  // the drag. Call the patched handlers directly with one DataTransfer.
+  // That is the same sequence the button's listeners run.
+  const start = doc.defaultView.gStart, over = doc.defaultView.gOver, drop = doc.defaultView.gDrop;
+  if (!start) return {error: 'gStart not installed', names: Object.keys(byName)};
+  const idOf = {
+    PatchOther: 'g-other', PatchParent: 'g-parent', PatchChild: 'g-child'
+  };
+  function drag(from, to, where) {
+    const dt = new DataTransfer();
+    const src = byName[from], dst = byName[to];
+    const r = dst.getBoundingClientRect();
+    const y = where === 'before' ? r.top + 1 : where === 'after' ? r.bottom - 1 : r.top + r.height / 2;
+    let err = '';
+    try { start({preventDefault(){}, stopPropagation(){}, dataTransfer: dt}, idOf[from]); }
+    catch (e) { err = 'start ' + e; }
+    try { over({preventDefault(){}, stopPropagation(){}, dataTransfer: dt, currentTarget: dst, clientY: y}, idOf[to]); }
+    catch (e) { err += ' over ' + e; }
+    const mark = dst.className;
+    try { drop({preventDefault(){}, stopPropagation(){}, dataTransfer: dt, currentTarget: dst, clientY: y}, idOf[to]); }
+    catch (e) { err += ' drop ' + e; }
+    out.marks.push({where, y, top: r.top, h: r.height, mark, err, types: [...dt.types]});
+  }
+  // Middle of the row nests. The top edge of a top-level row lifts a child
+  // back out and places it before that row. The bottom edge then reorders
+  // two top-level rows. Each step leaves the previous result in place.
+  // One drop per call. React applies the updater on the next render, so
+  // a second drop in the same turn still reads the old group list and
+  // overwrites the first. The caller waits for the save between calls.
+  const step = '__STEP__';
+  if (step === 'nest') drag('PatchOther', 'PatchParent', 'into');
+  else if (step === 'lift') drag('PatchChild', 'PatchParent', 'before');
+  else if (step === 'reorder') drag('PatchChild', 'PatchParent', 'after');
+  out.steps.push(step);
+  if (step === 'reorder') {
+    const ev = new MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: 40, clientY: 40});
+    byName.PatchOther.dispatchEvent(ev);
+    const labels = doc.defaultView.__gMenu || [];
+    out.menuText = labels.join(',');
+    out.menu = ev.defaultPrevented && labels.some((l) => l.indexOf('\u653e\u5165') === 0);
+    byName.PatchOther.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true}));
+    out.menuTop = (doc.defaultView.__gMenu || []).indexOf('\u79fb\u5230\u9876\u5c42') !== -1;
+  }
+  return out;
+})()
+'''
+
+
+def _read_groups(db: Path) -> tuple[list, dict]:
+    import sqlite3
+
+    if not db.exists():
+        return [], {}
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        row = con.execute("SELECT value FROM ItemTable WHERE key=?", (EXT_ID,)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        return [], {}
+    state = json.loads(row[0])
+    for key, value in state.items():
+        if str(key).startswith("sessionGroups:") and isinstance(value, list):
+            order = [g.get("id") for g in value if isinstance(g, dict)]
+            parents = {g.get("id"): g.get("parentId") for g in value if isinstance(g, dict)}
+            return order, parents
+    return [], {}
+
+
+def _drag_reached(saved: tuple[list, dict], step: str) -> bool:
+    order, parents = saved
+    if step == "nest":
+        return parents.get("g-other") == "g-parent"
+    if step == "lift":
+        return not parents.get("g-child") and parents.get("g-other") == "g-parent"
+    child_at = order.index("g-child") if "g-child" in order else -1
+    parent_at = order.index("g-parent") if "g-parent" in order else -1
+    return child_at > parent_at >= 0 and not parents.get("g-child")
+
+
+def _drag_check(ws_url: str):
+    """Replay a group drag on the rendered headers and read the saved tree.
+
+    The class left on the header proves the handler ran. The globalState
+    read proves the updater wrote parentId, which is what the user sees
+    after the extension saves.
+    """
+    db = SANDBOX / "data" / "User/globalStorage/state.vscdb"
+    seen: dict = {}
+    saved_steps: dict = {}
+    for step in ("nest", "lift", "reorder"):
+        seen = _cdp(ws_url, "Runtime.evaluate", {
+            "expression": DRAG_JS.replace("__STEP__", step), "returnByValue": True})
+        if not isinstance(seen, dict):
+            return {"error": f"drag script returned {seen!r}"}
+        saved = None
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            saved = _read_groups(db)
+            if _drag_reached(saved, step):
+                break
+            time.sleep(0.4)
+        saved_steps[step] = saved
+    order, parents = saved_steps.get("reorder") or ([], {})
+    nest_order, nest_parents = saved_steps.get("nest") or ([], {})
+    seen["parents"] = parents
+    seen["nestParents"] = nest_parents
+    seen["order"] = order
+    child_at = order.index("g-child") if "g-child" in order else -1
+    parent_at = order.index("g-parent") if "g-parent" in order else -1
+    seen["nest"] = nest_parents.get("g-other") == "g-parent"
+    seen["lift"] = not parents.get("g-child")
+    seen["reorder"] = child_at > parent_at >= 0
+    seen["saved"] = {k: {"order": v[0], "parents": v[1]} for k, v in saved_steps.items()}
+    return seen
 
 
 def _cdp_collect(ws_url: str) -> dict:
@@ -1610,6 +1864,37 @@ def _cdp_collect(ws_url: str) -> dict:
                     exceptions.append(msg["params"]["exceptionDetails"].get("text", ""))
             dom = await call("Runtime.evaluate", {"expression": DOM_PROBE, "returnByValue": True})
             return {"exceptions": exceptions, "dom": dom.get("result", {}).get("result", {}).get("value")}
+
+    return asyncio.run(once())
+
+
+def _shoot(ws_url: str, dest: Path) -> None:
+    """Save one picture of the sandbox window."""
+    import base64
+
+    raw = _cdp_raw(ws_url, "Page.captureScreenshot", {"format": "png"})
+    data = (raw.get("result") or {}).get("data")
+    if data:
+        dest.write_bytes(base64.b64decode(data))
+        print(f"shot {dest}")
+
+
+def _cdp_raw(ws_url: str, method: str, params: dict) -> dict:
+    import asyncio
+
+    try:
+        import websockets
+    except ImportError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "websockets", "-q"])
+        import websockets
+
+    async def once():
+        async with websockets.connect(ws_url, max_size=40_000_000) as ws:
+            await ws.send(json.dumps({"id": 1, "method": method, "params": params}))
+            while True:
+                msg = json.loads(await ws.recv())
+                if msg.get("id") == 1:
+                    return msg
 
     return asyncio.run(once())
 
