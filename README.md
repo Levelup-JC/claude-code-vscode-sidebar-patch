@@ -1,82 +1,92 @@
-# Claude Code VS Code 侧边栏补丁
+# Claude Code sidebar patch for VS Code
 
-给 VS Code 里的 Claude Code 插件（`anthropic.claude-code`）侧边栏加几项本地改动：会话分组的颜色区分、分组拖拽排序、两级分组、按会话独立的模型选择、上下文满了提示开新线程。
+Local changes to the Claude Code extension (`anthropic.claude-code`) sidebar: group rows in their own color, drag to reorder, two levels of nesting, a model remembered per session, and a prompt to open a new thread when the context is half full.
 
-![侧边栏示意图](assets/sidebar-preview.png)
+![sidebar preview](assets/sidebar-preview.png)
 
-> 上图是脚本生成的示意图，使用虚构的会话名，不是截图。
+The picture is drawn by the script. The session names are made up.
 
-## 功能
+## What it changes
 
-| 功能 | 说明 |
+| Change | Behavior |
 | --- | --- |
-| 分组颜色 | 分组行用橙色底和左侧色条，与会话原色区分开 |
-| 运行状态 | 分组里有正在运行或等待输入的会话时，分组行深橙并缓慢闪动 |
-| 未读提示 | 有未读的已完成会话时，分组更深、色条更粗，不闪 |
-| 分组排序 | 拖动分组标题改变顺序，组内会话跟着走 |
-| 两级分组 | 把分组拖到另一个分组中间，或右键选择「放入」，只到两级 |
-| 会话拖入分组 | 会话可以拖到分组任意位置，不限分组标题 |
-| 隐藏归档 | Archived sessions 区块整块隐藏，归档名单和对话文件都保留 |
-| 组内排序 | 分组内的会话按最后一条消息的完成时间排列，最新的在最上面 |
-| 绝对时间 | 会话行右侧显示最后一条消息的完成时间，今年显示 `MM-DD HH:mm`，跨年显示 `YYYY-MM-DD HH:mm` |
-| 按会话的模型 | 切换模型只影响当前会话，不影响其他正在运行的会话；重开后记得住 |
-| 上下文提示 | 不自动压缩。上下文过半时提示开新线程，点击发送 `/handoff` |
+| Group color | An orange wash and a left bar, so a group is not the same color as a session |
+| Running | A group with a running or waiting session pulses a deeper orange |
+| Unread | A group with an unread finished session stays deep orange, with a thicker bar, and does not move |
+| Reorder | Drag a group header. Its sessions move with it |
+| Two levels | Drop a group on the middle of another, or use the right-click menu. One level of nesting |
+| Drop a session | A session can be dropped anywhere in a group, not only on the header |
+| Archive | The Archived sessions block is hidden. The archive list and the transcripts stay |
+| Order | Sessions inside a group are ordered by the last message, newest first |
+| Time | A session row shows when the last message finished. `MM-DD HH:mm` in the same year, `YYYY-MM-DD HH:mm` across years |
+| Model | Picking a model changes this session only. The choice is remembered when the session opens again |
+| Context | No auto compact. Past half full, the pie says to open a new thread and sends `/handoff` |
 
-## 环境
+## Requirements
 
-- macOS（自动运行部分使用 LaunchAgent）
-- VS Code，已安装 `anthropic.claude-code`
-- Python 3（系统自带即可，只用标准库）
-- Node.js（脚本用 `node --check` 校验改完的 JS）
+- macOS. The automatic re-run uses a LaunchAgent.
+- VS Code with `anthropic.claude-code` installed.
+- Python 3. The script uses the standard library only.
+- Node.js. The script runs `node --check` on the patched bundle before it writes.
 
-## 安装
+## Install
 
 ```bash
 git clone https://github.com/<your-account>/claude-code-vscode-sidebar-patch.git
 cd claude-code-vscode-sidebar-patch
 
-# 1. 打补丁
+# 1. See which sub-patches match. Writes nothing.
+python3 reapply.py --check
+
+# 2. Apply.
 python3 reapply.py
 
-# 2. 可选：安装自动重打（登录时 + 插件更新时运行）
+# 3. Optional: re-apply at login and whenever the extension updates.
 ./install-launchagent.sh
 ```
 
-然后在 VS Code 里执行 `Developer: Reload Window`。
+Then run `Developer: Reload Window` in VS Code.
 
-如果需要 `/handoff` 命令，把 `optional/handoff.md` 复制到 `~/.claude/commands/`。
+For the `/handoff` command, copy `optional/handoff.md` to `~/.claude/commands/`.
 
-## 工作原理
+## How it works
 
-Marketplace 发布的插件是压缩过的 JavaScript，每次更新都会整体替换。补丁不依赖固定的变量名，而是用正则在代码结构里找位置：
+The Marketplace build is minified and replaced on every update. The patch finds its places by structure, not by the minified names.
 
-- 找不到位置时停止，并输出 `BLOCKED: <原因>`，不会硬改。
-- 每次写入前备份为 `*.bak-before-group-patch`。
-- 写完用 `node --check` 检查语法，不通过就恢复原文件。
-- 重复运行是安全的，已经打过的部分会跳过。
+- Each sub-patch stands alone. An anchor that moved is skipped and named. The rest still apply.
+- The whole result is parsed with `node --check` in memory. Nothing is written unless that passes.
+- `python3 reapply.py --check` does the matching and the syntax check, and writes nothing. It prints one `OK` or `FAIL` line per sub-patch.
+- A skipped sub-patch raises a macOS notification with the extension version and the sub-patch name.
+- A run that finishes copies the group tree to `~/.config/claude-vscode-group-patch/groups-snapshot.json`, keyed by working directory, with a timestamp, keeping the last few copies. When a group is read back without its `parentId`, or missing a session it used to hold, only the missing piece is filled in. Later edits are left as they are.
+- The first write of a file is backed up as `*.bak-before-group-patch`.
+- Running the script again is safe. Work that is already present is skipped.
 
-插件更新后，补丁会被覆盖。`install-launchagent.sh` 安装的 LaunchAgent 会在 `extensions.json` 变化时重新运行脚本。日志在 `~/Library/Logs/claude-code-sidebar-patch.log`。
+An extension update replaces the bundle. The LaunchAgent installed by `install-launchagent.sh` runs the script again when `extensions.json` changes. The log is `~/Library/Logs/claude-code-sidebar-patch.log`. The agent puts `~/.local/node/bin` on `PATH`, because launchd starts with a short one and `node --check` needs node.
 
-## 撤销
+## After an update
 
-每个被修改的文件旁边都有 `.bak-before-group-patch` 备份。把备份复制回原文件名即可恢复，然后 Reload Window。也可以直接更新或重装插件，插件目录会被替换为官方版本。
+Run `python3 reapply.py --check`. A `FAIL` line names the sub-patch whose anchor moved. Drag and nesting live in `webview groups`. The hierarchy itself lives in `webview schema`, `webview parent push`, `host schema`, `host parent store` and `host snapshot`. Fix that anchor. Do not copy an old `*.bak-before-group-patch` over the new bundle. The stock build drops `parentId` while the patch is absent, which flattens the tree. Once the patch is back, the read path fills the missing parents and sessions from the snapshot and from the `sessionGroupParents` copy in globalState.
 
-## 限制
+## Undo
 
-- 只在 macOS 上测试过。
-- 依赖插件的内部代码结构。插件大版本改动较大时，脚本可能停止（`BLOCKED`），需要按报错调整正则。
-- 按会话的模型记忆保存在 VS Code 的 globalState 中，只在本机有效。
+Each changed file has a `.bak-before-group-patch` beside it. Copy it back over the file and reload the window. Reinstalling the extension also returns the official bundle.
 
-## 免责声明
+## Limits
 
-本项目是非官方的第三方脚本，与 Anthropic 无关，不由 Anthropic 维护或背书。脚本会修改本机已安装的插件文件，请自行判断风险，并遵守 Anthropic 的服务条款和插件许可。使用前请先备份。本项目按现状提供，不附带任何保证。
+- Tested on macOS only.
+- The patch follows the plugin's internal structure, so a large update can make an anchor miss. `--check` names it.
+- The per-session model memory is in VS Code globalState, on this machine only.
 
-## 目录
+## Disclaimer
+
+This is an unofficial third-party script. It is not written, maintained, or endorsed by Anthropic. It edits the extension files installed on this machine. Judge that for yourself, and follow Anthropic's terms and the extension license. Back up first. It is provided as is, with no warranty.
+
+## Files
 
 ```
-reapply.py                 主脚本：打补丁
-install-launchagent.sh     安装自动重打的 LaunchAgent
-optional/handoff.md        可选的 /handoff 命令文件
-docs/HANDOVER.md           交接说明：需求、结构、逐项改动
-assets/sidebar-preview.png 效果示意图（虚构数据）
+reapply.py                 the patcher
+install-launchagent.sh     installs the LaunchAgent that re-runs it
+optional/handoff.md        the optional /handoff command
+docs/HANDOVER.md           what changed and why
+assets/sidebar-preview.png a drawn preview, with made-up names
 ```

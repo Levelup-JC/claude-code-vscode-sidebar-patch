@@ -5,17 +5,14 @@ Patches:
 - Group rows use a Claude-orange tint so they do not blend into sessions.
 - Group headers can be dragged to reorder. Sessions stay on the group
   (sessionIds move with the group object).
+- A group can be nested one level under another group (drag onto the middle
+  of a group, or use the group right-click menu).
 - A group with a running or waiting session pulses a deeper orange.
   A group with an unread finished session stays deep orange, without motion.
   Idle sessions leave the group on the light tint.
-- The model picker changes only the current session. It no longer writes
-  the model into ~/.claude/settings.json, which other running sessions watch.
-  Each session's pick is kept in globalState "sessionModels" and given back
-  when that session is opened again.
 - Session rows show the absolute time of the last message.
 - The Archived sessions block is hidden. The archive list and transcripts stay.
 - Sessions inside a group are ordered by last activity, newest first.
-- A session can be dropped anywhere inside a group, not only on its header.
 - The context pie no longer sends /compact. It tells you to open a new
   thread and run /handoff.
 
@@ -24,27 +21,38 @@ script retargets the current install by structure, not by old symbol names.
 
 Usage:
     python3 ~/.config/claude-vscode-group-patch/reapply.py
+    python3 ~/.config/claude-vscode-group-patch/reapply.py --check
 
 Then in VS Code: Developer: Reload Window.
+
+--check matches every sub-patch and runs node --check on the result in
+memory. It writes nothing. A sub-patch whose anchor moved is skipped and
+named; the rest still apply. Nothing is written unless node --check passes.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HOME = Path.home()
 EXT_ROOT = HOME / ".vscode/extensions"
-STAMP = Path(__file__).with_name("applied-version.txt")
+CONFIG_DIR = Path(__file__).resolve().parent
+STAMP = CONFIG_DIR / "applied-version.txt"
+SNAPSHOT = CONFIG_DIR / "groups-snapshot.json"
+SNAPSHOT_KEEP = 8
 JS_MARKER = "application/x-claude-code-group"
 CSS_MARKER = "USER PATCH: session group contrast"
 CSS_REORDER = "USER PATCH: group reorder"
 CSS_ACTIVITY = "USER PATCH: group activity v2"
 HANDOFF_MARKER = "不要压缩，开新线程"
+V2_MARKER = "/*USER PATCH:v2*/"
 
 CSS_PATCH = """
 /* USER PATCH: session group contrast. Delete this block to restore upstream styles. */
@@ -105,9 +113,33 @@ CSS_PATCH = """
 """
 
 
+class PatchError(Exception):
+    """One anchor did not match. The caller decides whether to stop."""
+
+
 def fail(msg: str) -> None:
-    print(f"BLOCKED: {msg}", file=sys.stderr)
-    sys.exit(1)
+    raise PatchError(msg)
+
+
+def notify(version: str, names: list[str]) -> None:
+    """A skipped patch must not stay quiet. launchd has no terminal."""
+    body = f"{version}: " + ", ".join(names)
+    print(f"NOTIFY: {body}", file=sys.stderr)
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.run(
+            [
+                "osascript", "-e",
+                "display notification " + json.dumps("skipped: " + ", ".join(names))
+                + " with title " + json.dumps(f"Claude sidebar patch {version}"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"notification failed: {exc}", file=sys.stderr)
 
 
 def active_extension() -> Path:
@@ -145,7 +177,6 @@ def patch_css(css_path: Path) -> str:
         return "css already patched"
     backup(css_path)
     if CSS_MARKER in text or CSS_REORDER in text:
-        # Partial older patch: drop from the first marker and rewrite both blocks.
         cut = min(i for i in (text.find(CSS_MARKER), text.find(CSS_REORDER)) if i >= 0)
         text = text[:cut].rstrip() + "\n"
     else:
@@ -161,13 +192,488 @@ def once(text: str, pattern: re.Pattern[str], label: str) -> re.Match[str]:
     return hits[0]
 
 
+# --------------------------------------------------------------------------
+# small source scanner: minified bundles need real bracket matching
+# --------------------------------------------------------------------------
+
+def scan_end(text: str, start: int, open_ch: str = "(", close_ch: str = ")") -> int:
+    """Index just after the closing bracket that matches text[start]."""
+    depth = 0
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "\"'`":
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    break
+                i += 1
+            i += 1
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    fail(f"unbalanced {open_ch}{close_ch} starting at {start}")
+    return -1
+
+
+def split_top_level(text: str, sep: str = ",") -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "\"'`":
+            quote = ch
+            cur.append(ch)
+            i += 1
+            while i < n:
+                cur.append(text[i])
+                if text[i] == "\\":
+                    if i + 1 < n:
+                        cur.append(text[i + 1])
+                        i += 2
+                        continue
+                elif text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == sep and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def parse_props(props_text: str) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for chunk in split_top_level(props_text):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        key, _, value = chunk.partition(":")
+        props[key.strip()] = value.strip()
+    return props
+
+
+def find_call(text: str, start: int, name: str) -> tuple[int, int, str]:
+    """Find `name({...})` at/after start. Returns (open_brace, end, props_text)."""
+    idx = text.index(name, start)
+    open_brace = text.index("{", idx)
+    end = scan_end(text, open_brace, "{", "}")
+    return open_brace, end, text[open_brace + 1 : end - 1]
+
+
+# --------------------------------------------------------------------------
+# webview
+# --------------------------------------------------------------------------
+
+GROUP_ROW_RE = re.compile(
+    r"(?P<list>\w+)\.grouped\.map\(\(\{group:(?P<grp>\w+),items:(?P<itm>\w+)\}\)=>"
+    r"(?P<ff>\w+)\((?P<fs>\$?\w+),\{children:\[(?P<cf>\w+)\((?P<cs>\w+),\{"
+)
+# 2.1.336 wraps each group in its own div. The header is the first child of
+# that div, not the direct child of the list map.
+GROUP_ROW_V336_RE = re.compile(
+    r"(?P<list>\w+)\.grouped\.map\(\(\{group:(?P<grp>\w+),items:(?P<itm>\w+)\}\)=>"
+    r'(?P<ff>\w+)\("(?P<fs>div)",\{'
+)
+
+
+def webview_group_shape(text: str) -> dict[str, str]:
+    """Find the group list render and pull out every symbol it uses."""
+    m = GROUP_ROW_RE.search(text)
+    wrapped = False
+    if not m:
+        m = GROUP_ROW_V336_RE.search(text)
+        wrapped = m is not None
+    if not m:
+        fail("group list render not found")
+    d = m.groupdict()
+    header_at = m.end()
+    if wrapped:
+        # The header component sits inside the div's props, after `children:[`.
+        div_open = text.index("{", m.end() - 1)
+        div_end = scan_end(text, div_open, "{", "}")
+        head = re.search(
+            r"children:\[(?P<cf>\w+)\((?P<cs>\w+),\{",
+            text[m.end(): div_end],
+        )
+        if not head:
+            fail("group header call not found inside the group div")
+        d["cf"], d["cs"] = head.group("cf"), head.group("cs")
+        header_at = m.end() + head.end()
+    map_start = text.index(".map(", m.start())
+    block_end = scan_end(text, map_start + len(".map(") - 1, "(", ")")
+    block = text[m.start() : block_end]
+    d["block"] = block
+    d["block_start"] = m.start()
+    d["block_end"] = block_end
+
+    props_start = text.index("{", header_at - 1)
+    props_end = scan_end(text, props_start, "{", "}")
+    props = parse_props(text[props_start + 1 : props_end - 1])
+    d["props"] = props
+
+    def fn_of(key: str) -> str:
+        value = props[key]
+        hit = re.search(r"=>(\w+)\(", value)
+        if not hit:
+            fail(f"cannot read function of prop {key}: {value}")
+        return hit.group(1)
+
+    d["toggle"] = fn_of("onToggleCollapsed")
+    d["menu"] = fn_of("onContextMenu")
+    d["finish"] = fn_of("onFinishRename")
+    d["cancel"] = fn_of("onCancelRename")
+    if "onDragOver" in props:
+        d["over"] = fn_of("onDragOver")
+        d["leave"] = fn_of("onDragLeave")
+        d["drop"] = fn_of("onDrop")
+        d["dropobj"] = ""
+    elif "drop" in props:
+        # 2.1.336 folds the four drag handlers into one object, spread onto the button.
+        spread = re.search(r"\.\.\.(\w+)\(\{kind:", props["drop"])
+        if not spread:
+            fail(f"cannot read the drop object: {props['drop']}")
+        d["dropobj"] = spread.group(1)
+        d["over"] = d["leave"] = d["drop"] = ""
+    else:
+        # The same object is spread onto the wrapping div instead of the header.
+        div_open = text.index("{", m.end() - 1)
+        div_end = scan_end(text, div_open, "{", "}")
+        spread = re.search(r"(\w+)\(\{kind:\"group\",groupId:", text[div_open:div_end])
+        if not spread:
+            fail("group header has neither drag handlers nor a drop object")
+        d["dropobj"] = spread.group(1)
+        d["over"] = d["leave"] = d["drop"] = ""
+    d["renaming"] = re.match(r"(\w+)===", props["isRenaming"]).group(1)
+    if "isDropTarget" in props:
+        d["droptarget"] = re.match(r"(\w+)\?\.kind", props["isDropTarget"]).group(1)
+    else:
+        # The drop highlight moved onto the wrapping div. Read it from there.
+        mark = re.search(r"(\w+)\?\.kind===", text[m.start(): header_at])
+        if not mark:
+            fail("drop target flag not found")
+        d["droptarget"] = mark.group(1)
+    d["menustate"] = re.match(r"(\w+)\?\.source", props["hasMenuOpen"]).group(1)
+    d["dotfn"] = re.search(r"&&(\w+)\?\.", props["dot"]).group(1)
+    d["row"] = re.search(r"\.map\((\w+)\)", block).group(1)
+    d["collapsed"] = props["collapsed"].split(".")[0]
+
+    status = re.search(r"openState:(\w+)\(", text)
+    if not status:
+        fail("session status function not found")
+    d["status"] = status.group(1)
+
+    menu_def = once(text, re.compile(r"function " + d["menu"] + r"\("), "group menu function")
+    window = text[menu_def.start() : menu_def.start() + 200]
+    guard = re.search(r"if\(!(\w+)\|\|!(\w+)\)return;", window)
+    if not guard:
+        fail("group state guard not found in menu function")
+    d["groups"] = guard.group(1)
+    d["updater"] = guard.group(2)
+    return d
+
+
+def webview_helpers(d: dict[str, str]) -> str:
+    grp, itm = d["grp"], d["itm"]
+    ff, fs = d["ff"], d["fs"]
+    cf, cs = d["cf"], d["cs"]
+    row, status, ghost = d["row"], d["status"], d["ghost"]
+    groups, updater = d["groups"], d["updater"]
+    dotfn = d["dotfn"]
+    togg, menu = d["toggle"], d["menu"]
+    ren, dropst = d["renaming"], d["droptarget"]
+    menust = d["menustate"]
+    over, leave, drop, dropobj = d["over"], d["leave"], d["drop"], d["dropobj"]
+    if dropobj:
+        session_drag = (
+            f"onDragOver:(He)=>{{if(gDragState.drag){{gOver(He,{grp}.id);return}}}},"
+            f"onDragLeave:(He)=>{{if(gDragState.drag){{gLeave(He,{grp}.id);return}}}},"
+            f"onDrop:(He)=>{{if(gDragState.drag){{gDrop(He,{grp}.id);return}}}},"
+            f"drop:{dropobj}({{kind:\"group\",groupId:{grp}.id}}),"
+        )
+    else:
+        session_drag = (
+            f"onDragOver:(He)=>{{if(gDragState.drag){{gOver(He,{grp}.id);return}}{over}(He,{{kind:\"group\",groupId:{grp}.id}})}},"
+            f"onDragLeave:(He)=>{{if(gDragState.drag){{gLeave(He,{grp}.id);return}}{leave}(He,{{kind:\"group\",groupId:{grp}.id}})}},"
+            f"onDrop:(He)=>{{if(gDragState.drag){{gDrop(He,{grp}.id);return}}{drop}(He,{{kind:\"group\",groupId:{grp}.id}})}},"
+        )
+    return (
+        f"function gTone(gItems){{let live=!1,done=!1;for(let s of gItems){{let x={status}(s);"
+        'if(x==="running"||x==="waiting")live=!0;else if(x==="unread")done=!0}'
+        'return live?"live":done?"done":void 0}'
+        f"function gZone(el,y,id){{let rows={groups}||[],drag=gDragState.drag&&rows.find((x)=>x.id===gDragState.drag.id),"
+        f"t=rows.find((x)=>x.id===id),blocked=!!(t&&t.parentId)||!!(drag&&rows.some((x)=>x.parentId===drag.id)),"
+        "r=el.getBoundingClientRect(),p=(y-r.top)/Math.max(r.height,1);"
+        'if(blocked)return p<.5?"before":"after";return p<.2?"before":p>.8?"after":"into"}'
+        "function gMark(el,edge){if(!el)return;gUnmark(el);"
+        'el.classList.add(edge==="before"?"reorder-before":edge==="after"?"reorder-after":"reorder-into")}'
+        'function gUnmark(el){if(!el)return;el.classList.remove("reorder-before","reorder-after","reorder-into")}'
+        f"function gStart(ue,gid){{if(!{groups}||!{updater}){{ue.preventDefault();return}}ue.stopPropagation();"
+        'let nonce=`g-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,'
+        f"grp=({groups}||[]).find((x)=>x.id===gid);"
+        'ue.dataTransfer.setData("application/x-claude-code-group",nonce),ue.dataTransfer.effectAllowed="move",'
+        f'gDragState.drag={{nonce,id:gid}},gDragState.skip=!0,{ghost}(ue.dataTransfer,grp?.name??"Group")}}'
+        "function gOver(ue,gid){let d=gDragState.drag;"
+        'if(!d||d.id===gid||!ue.dataTransfer.types.includes("application/x-claude-code-group"))return;'
+        "ue.preventDefault(),ue.stopPropagation(),ue.dataTransfer.dropEffect=\"move\";"
+        "gMark(ue.currentTarget,gZone(ue.currentTarget,ue.clientY,gid))}"
+        "function gLeave(ue,gid){gUnmark(ue.currentTarget)}"
+        f"function gDrop(ue,gid){{let d=gDragState.drag,rows={groups}||[];gDragState.drag=null;"
+        'if(!d||!rows.length||ue.dataTransfer.getData("application/x-claude-code-group")!==d.nonce)return;'
+        "ue.preventDefault(),ue.stopPropagation();"
+        "let edge=gZone(ue.currentTarget,ue.clientY,gid);gUnmark(ue.currentTarget);"
+        "if(d.id===gid)return;let drag=rows.find((x)=>x.id===d.id),target=rows.find((x)=>x.id===gid);"
+        "if(!drag||!target)return;let hasKids=rows.some((x)=>x.parentId===drag.id),"
+        "targetParent=target.parentId&&rows.some((x)=>x.id===target.parentId&&!x.parentId)?target.parentId:void 0;"
+        'if(edge==="into"){if(hasKids||targetParent||target.parentId===drag.id)return;'
+        f"{updater}(rows.map((x)=>x.id===drag.id?{{...x,parentId:target.id}}:x));return}}"
+        "if(hasKids&&targetParent)return;let moved={...drag};"
+        "if(targetParent)moved.parentId=targetParent;else delete moved.parentId;"
+        "let arr=rows.filter((x)=>x.id!==drag.id),idx=arr.findIndex((x)=>x.id===target.id);"
+        f'if(idx<0)return;if(edge==="after")idx+=1;arr.splice(idx,0,moved),{updater}(arr)}}'
+        f"function gHidden(rows,g){{if(!g.parentId)return!1;let p=rows.find((r)=>r.group.id===g.parentId);"
+        "return!!(p&&p.group.collapsed)}"
+        f"function gHead({grp},{itm},extra){{return {cf}({cs},{{name:{grp}.name,collapsed:{grp}.collapsed,count:{itm}.length,"
+        f"dot:{grp}.collapsed&&{dotfn}?.([...{itm},...extra]),"
+        f"hasMenuOpen:{menust}?.source===void 0&&{menust}?.groupId==={grp}.id,"
+        f"isRenaming:{ren}==={grp}.id,isDropTarget:{dropst}?.kind===\"group\"&&{dropst}.groupId==={grp}.id,"
+        f"onToggleCollapsed:()=>{{if(gDragState.skip){{gDragState.skip=!1;return}}{togg}({grp})}},"
+        f"onContextMenu:(He)=>{menu}(He,{grp}),"
+        f"onFinishRename:(He)=>{d['finish']}({grp}.id,He),onCancelRename:()=>{d['cancel']}(null),"
+        + session_drag +
+        f"gDraggable:{ren}!=={grp}.id,"
+        f"onDragStart:(He)=>gStart(He,{grp}.id),"
+        "onDragEnd:()=>{gDragState.drag=null,gDragState.skip=!0,setTimeout(()=>{gDragState.skip=!1},50)},"
+        f"gActivity:gTone([...{itm},...extra])}})}}"
+        f"function gRows(rows){{let top=rows.filter(({{group:gGrp}})=>!gGrp.parentId||!rows.some((r)=>r.group.id===gGrp.parentId)),"
+        "kids=(id)=>rows.filter(({group:gGrp})=>gGrp.parentId===id);"
+        f"return top.map(({{group:{grp},items:{itm}}})=>{{let ch=kids({grp}.id),extra=ch.flatMap((c)=>c.items);"
+        f"return {ff}({fs},{{children:[gHead({grp},{itm},extra),!{grp}.collapsed&&{ff}(\"div\",{{className:\"group-nest\",children:["
+        f"ch.map(({{group:gKid,items:gItm}})=>{ff}({fs},{{children:[gHead(gKid,gItm,[]),"
+        f"!gKid.collapsed&&{ff}(\"div\",{{className:\"group-nest\",children:gItm.map({row})}})]}},gKid.id)),"
+        f"{itm}.map({row})]}})]}},{grp}.id)}})}}"
+        f"function gNestMenu(g){{let rows={groups}||[],items=[];if(!{updater})return items;"
+        "let hasKids=rows.some((r)=>r.parentId===g.id);"
+        'if(g.parentId)items.push({label:"移到顶层",separatorBefore:!0,'
+        f"onSelect:()=>{{let c={groups}||[];{updater}(c.map((r)=>{{if(r.id!==g.id)return r;let o={{...r}};return delete o.parentId,o}}))}}}});"
+        "if(!hasKids)for(let t of rows){if(t.id===g.id||t.parentId||t.id===g.parentId)continue;"
+        'items.push({label:`放入「${t.name}」`,separatorBefore:items.length===0,'
+        f"onSelect:()=>{{let c={groups}||[];{updater}(c.map((r)=>r.id===g.id?{{...r,parentId:t.id}}:r))}}}})}}"
+        "return items}"
+    )
+
+
+def patch_webview_groups(text: str) -> str:
+    """Group reorder, nesting, tint. Rebuilt for the current bundle layout."""
+    if V2_MARKER in text:
+        return text
+    d = webview_group_shape(text)
+
+    # 1. replace the group list render with our own renderer
+    text = text[: d["block_start"]] + f"gRows({d['list']}.grouped)" + text[d["block_end"] :]
+
+    # 2. the group header component: new props for drag and tint
+    comp_sig = once(
+        text,
+        re.compile(r"function " + re.escape(d["cs"]) + r"\(\{"),
+        "group header component",
+    )
+    sig_open = text.index("{", comp_sig.start())
+    sig_end = scan_end(text, sig_open, "{", "}")
+    sig_text = text[sig_open:sig_end]
+    if "gDraggable" in sig_text:
+        fail("group header component already patched")
+    new_sig = sig_text[:-1].rstrip().rstrip(",") + (
+        ",gDraggable:gDraggable=!1,gDragStart:gDragStart,gDragEnd:gDragEnd,gActivity:gActivity}"
+    )
+    text = text[:sig_open] + new_sig + text[sig_end:]
+
+    # 3. the header button: drag handles and tint classes
+    btn = once(
+        text,
+        re.compile(r"className:`\$\{\w+\.groupHeader\} \$\{\w+\?\w+\.dropTarget:\"\"\}`"),
+        "group header button",
+    )
+    old_cls = btn.group(0)
+    new_cls = (
+        old_cls[:-1]
+        + ' ${gActivity==="live"?"group-live":""} ${gActivity==="done"?"group-done":""}`'
+        + ",draggable:gDraggable?!0:void 0,onDragStart:gDraggable?gDragStart:void 0,"
+        + "onDragEnd:gDraggable?gDragEnd:void 0"
+    )
+    text = text.replace(old_cls, new_cls, 1)
+
+    # 4. helpers in the same scope as the group list.
+    # The drag-image helper is copied by name; that name changes between builds.
+    ghost = once(
+        text,
+        re.compile(
+            r'function (\w+)\((\w+),(\w+)\)\{let (\w+)=document\.createElement\("div"\);'
+            r'\4\.className=\w+\.dragImage\?\?"",\4\.textContent=\3'
+        ),
+        "drag image helper",
+    )
+    d["ghost"] = ghost.group(1)
+    anchor = once(text, re.compile(r"function " + re.escape(d["menu"]) + r"\("), "menu function")
+    text = text[: anchor.start()] + webview_helpers(d) + text[anchor.start() :]
+
+    # 5. drag state lives at module level so it survives re-renders
+    mime = once(
+        text,
+        re.compile(r'var (\w+)="application/x-claude-code-session-rows"'),
+        "session mime",
+    )
+    state = 'var gDragState={drag:null,skip:!1};'
+    text = text[: mime.start()] + state + text[mime.start() :]
+
+    # 6. right click menu: nest items
+    # the group is the second argument of the menu function, the first one is the event
+    rename = once(
+        text,
+        re.compile(r'\{label:"Rename group",onSelect:\(\)=>\w+\((\w+)\.id\)\}'),
+        "rename group menu item",
+    )
+    text = text.replace(
+        rename.group(0), rename.group(0) + ",...gNestMenu(" + rename.group(1) + ")", 1
+    )
+
+    # 7. the Ungrouped and Archived headers get the tint as well
+    for label, field in (("Ungrouped", "ungrouped"), ("Archived sessions", "archived")):
+        # 2.1.336 renames the loose bucket to "Sessions" while a filter is on.
+        pattern = r'name:"' + label + r'".{0,500}?onToggleCollapsed'
+        if label == "Ungrouped":
+            pattern = r'name:(?:"Ungrouped"|\w+\?"Sessions":"Ungrouped").{0,500}?onToggleCollapsed'
+        head = once(text, re.compile(pattern), f"{label} header")
+        call_sig = d["cf"] + "(" + d["cs"] + ",{"
+        start = text.rindex(call_sig, 0, head.end()) + len(call_sig) - 1
+        end = scan_end(text, start, "{", "}")
+        close = end - 1
+        text = (
+            text[:close]
+            + f",gActivity:gTone({d['list']}.{field})"
+            + text[close:]
+        )
+
+    # 8. deleting a group also lifts its children back to the top level
+    dele = once(
+        text,
+        re.compile(r"function (\w+)\(e,t\)\{return e\.filter\(\(n\)=>n\.id!==t\)\}"),
+        "delete group helper",
+    )
+    name = dele.group(1)
+    text = text.replace(
+        dele.group(0),
+        f"function {name}(e,t){{return e.filter((n)=>n.id!==t).map((n)=>{{"
+        "if(n.parentId!==t)return n;let c={...n};return delete c.parentId,c})}",
+        1,
+    )
+
+    # 9. sessions inside a group are ordered by last activity, newest first
+    builder = once(
+        text,
+        re.compile(r"grouped:\w+\.map\(\(\w+\)=>\(\{group:\w+,items:\w+\(\w+,\w+\.id\)\}\)\)"),
+        "grouped items builder",
+    )
+    items_call = re.search(r"items:(\w+)\((\w+),(\w+)\.id\)", builder.group(0))
+    getter, src, gid = items_call.groups()
+    text = text.replace(
+        builder.group(0),
+        builder.group(0).replace(
+            f"items:{getter}({src},{gid}.id)",
+            f"items:({getter}({src},{gid}.id)||[]).slice().sort((a,b)=>(b.lastModifiedTime.value||0)-(a.lastModifiedTime.value||0))",
+        ),
+        1,
+    )
+
+    # 10. the keyboard list skips children of a collapsed group
+    flat = once(
+        text,
+        re.compile(r"grouped\.flatMap\(\(\{group:(\w+),items:(\w+)\}\)=>\w+\.collapsed\?\[\]:\w+\)"),
+        "grouped keyboard list",
+    )
+    fg, fi = flat.group(1), flat.group(2)
+    text = text.replace(
+        flat.group(0),
+        "grouped.flatMap(({group:" + fg + ",items:" + fi + "})=>" + fg + ".collapsed||gHidden("
+        + d["list"] + ".grouped," + fg + ")?[]:" + fi + ")",
+        1,
+    )
+
+    # 11. hide the archived block
+    arch = once(
+        text,
+        re.compile(r"\.archived\.length>0&&\w+\("),
+        "archived block",
+    )
+    text = text.replace(arch.group(0), arch.group(0).replace("&&", "&&!1/*hideArchived*/&&"), 1)
+    arch_list = once(
+        text,
+        re.compile(r"\.\.\.\w+\?\[\]:\w+\.archived\]"),
+        "archived keyboard list",
+    )
+    text = text.replace(arch_list.group(0), "...[]]", 1)
+
+    return text
+
+
+def apply_session_time(text: str) -> str:
+    """Session rows show the absolute time of the last message."""
+    if "getFullYear()===n.getFullYear()" in text:
+        return text
+    m = once(
+        text,
+        re.compile(r"function (\w+)\((\w+)\)\{let \w+=Date\.now\(\)-\2,"),
+        "relative time formatter",
+    )
+    name, arg = m.group(1), m.group(2)
+    tail = 'return"now"}'
+    end = text.find(tail, m.start())
+    if end < 0:
+        fail("relative time formatter end not found")
+    old = text[m.start() : end + len(tail)]
+    new = (
+        f"function {name}({arg}){{if(!Number.isFinite({arg}))return\"\";"
+        f"let d=new Date({arg}),p=(x)=>String(x).padStart(2,\"0\"),n=new Date();"
+        'return(d.getFullYear()===n.getFullYear()?"":d.getFullYear()+"-")'
+        '+p(d.getMonth()+1)+"-"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes())}'
+    )
+    return text.replace(old, new, 1)
+
+
 def apply_handoff(text: str) -> str:
     """Point the context pie at /handoff instead of /compact."""
     if HANDOFF_MARKER in text:
         return text
     replacements = (
         (
-            "% context used — click to compact",
+            "% context used, click to compact",
+            "% context used。不要压缩，开新线程并写约300字转接",
+        ),
+        (
+            "% context used, see usage or compact",
             "% context used。不要压缩，开新线程并写约300字转接",
         ),
         (
@@ -178,145 +684,30 @@ def apply_handoff(text: str) -> str:
             "Click to compact now.",
             "开一个新线程。转接约300字，写清文件放在哪、主题、限制了哪些材料、下一步怎么接。",
         ),
+        (
+            "Press Enter to compact now.",
+            "开一个新线程。转接约300字，写清文件放在哪、主题、限制了哪些材料、下一步怎么接。",
+        ),
+        (
+            "Click to see usage or compact.",
+            "开一个新线程。转接约300字，写清文件放在哪、主题、限制了哪些材料、下一步怎么接。",
+        ),
+        (
+            "Press Enter to see usage or compact.",
+            "开一个新线程。转接约300字，写清文件放在哪、主题、限制了哪些材料、下一步怎么接。",
+        ),
     )
     for old, new in replacements:
         if text.count(old) != 1:
             fail(f"handoff string not unique: {old}")
         text = text.replace(old, new, 1)
-    click = once(
-        text,
-        re.compile(r'(\w+)=\(\)=>\{(\w+)\("/compact",\[\]\)\}'),
-        "compact click",
-    )
-    old_click = click.group(0)
-    if text.count(old_click) != 1:
-        fail("compact click is not unique")
-    text = text.replace(old_click, old_click.replace('"/compact"', '"/handoff"', 1), 1)
+    click = once(text, re.compile(r'e\.send\("/compact"'), "compact send")
+    text = text.replace(click.group(0), click.group(0).replace("/compact", "/handoff"), 1)
     return text
 
 
-MAP_RE = re.compile(
-    r"(?P<list>\w+)\.grouped\.map\(\(\{group:(?P<g>\w+),items:(?P<it>\w+)\}\)=>k\((?P<frag>\$?\w+),\{children:\[m\((?P<comp>\w+),\{name:(?P=g)\.name,collapsed:(?P=g)\.collapsed,count:(?P=it)\.length,"
-    r"isRenaming:(?P<ren>\w+)===(?P=g)\.id,isDropTarget:(?P<drop>\w+)\?\.kind===\"group\"&&(?P=drop)\.groupId===(?P=g)\.id,"
-    r"onToggleCollapsed:\(\)=>\{if\(gSkipClick\.current\)\{gSkipClick\.current=!1;return\}(?P<tog>\w+)\((?P=g)\)\},"
-    r"onContextMenu:\((?P<ev>\w+)\)=>(?P<menu>\w+)\((?P=ev),(?P=g)\),"
-    r"onFinishRename:\((?P=ev)\)=>(?P<fin>\w+)\((?P=g)\.id,(?P=ev)\),onCancelRename:\(\)=>(?P<can>\w+)\(null\),"
-    r"onDragOver:\((?P=ev)\)=>\{if\(gDrag\.current\)\{gOver\((?P=ev),(?P=g)\.id\);return\}(?P<over>\w+)\((?P=ev),\{kind:\"group\",groupId:(?P=g)\.id\}\)\},"
-    r"onDragLeave:\((?P=ev)\)=>\{if\(gDrag\.current\)\{gLeave\((?P=ev),(?P=g)\.id\);return\}(?P<leave>\w+)\((?P=ev),\{kind:\"group\",groupId:(?P=g)\.id\}\)\},"
-    r"onDrop:\((?P=ev)\)=>\{if\(gDrag\.current\)\{gDrop\((?P=ev),(?P=g)\.id\);return\}(?P<dropfn>\w+)\((?P=ev),\{kind:\"group\",groupId:(?P=g)\.id\}\)\},"
-    r"draggable:(?P=ren)!==(?P=g)\.id,"
-    r"onDragStart:\((?P=ev)\)=>gStart\((?P=ev),(?P=g)\.id\),"
-    r"onDragEnd:\(\)=>\{gClear\(\);setTimeout\(\(\)=>\{gSkipClick\.current=!1\},50\)\},"
-    r"reorderEdge:gEdge&&gEdge\.id===(?P=g)\.id\?gEdge\.edge:void 0,activity:gTone\((?P=it)\)\}\),"
-    r"!(?P=g)\.collapsed&&(?P=it)\.map\((?P<row>\w+)\)\]\},(?P=g)\.id\)\)"
-)
-
-
-def apply_nest(text: str) -> str:
-    """Two-level groups. Drop a group on the middle of another to nest it."""
-    if '"reorder-into"' in text:
-        return text
-    old_cls = '${w==="before"?"reorder-before":""} ${w==="after"?"reorder-after":""}'
-    new_cls = old_cls + ' ${w==="into"?"reorder-into":""}'
-    if text.count(old_cls) != 1:
-        fail("reorder class string is not unique")
-    text = text.replace(old_cls, new_cls, 1)
-
-    old_zone = 'rc=ue.clientY<Yo.top+Yo.height/2?"before":"after"'
-    if text.count(old_zone) != 1:
-        fail("group drag zone is not unique")
-    text = text.replace(old_zone, "rc=gZone(ue.currentTarget,ue.clientY,Dt)", 1)
-
-    drop_re = re.compile(
-        r"function gDrop\(ue,Dt\)\{let Sn=gDrag\.current,Yo=(\w+)\.current;"
-        r"if\(!Sn\|\|!Yo\|\|!(\w+)\|\|ue\.dataTransfer\.getData\(\"application/x-claude-code-group\"\)!==Sn\.nonce\)\{gClear\(\);return\}"
-        r"ue\.preventDefault\(\),ue\.stopPropagation\(\);let rc=ue\.currentTarget\.getBoundingClientRect\(\),"
-        r"rl=ue\.clientY<rc\.top\+rc\.height/2\?\"before\":\"after\",Wa=Yo\.findIndex\(\(Tm\)=>Tm\.id===Sn\.id\);"
-        r"if\(gClear\(\),Wa<0\)return;let Lzt=Yo\.slice\(\),\[hNe\]=Lzt\.splice\(Wa,1\),Tzt=Lzt\.findIndex\(\(NU\)=>NU\.id===Dt\);"
-        r"if\(Tzt<0\)return;if\(rl===\"after\"\)Tzt\+=1;Lzt\.splice\(Tzt,0,hNe\),\2\(Lzt\)\}"
-    )
-    drop_m = once(text, drop_re, "group drop")
-    groups_ref, updater = drop_m.group(1), drop_m.group(2)
-    new_drop = (
-        f"function gDrop(ue,Dt){{let Sn=gDrag.current,Yo={groups_ref}.current;"
-        f'if(!Sn||!Yo||!{updater}||ue.dataTransfer.getData("application/x-claude-code-group")!==Sn.nonce){{gClear();return}}'
-        "ue.preventDefault(),ue.stopPropagation();let rl=gZone(ue.currentTarget,ue.clientY,Dt);gClear();"
-        "if(Sn.id===Dt)return;let drag=Yo.find((g)=>g.id===Sn.id),target=Yo.find((g)=>g.id===Dt);"
-        "if(!drag||!target)return;let isParent=Yo.some((g)=>g.parentId===drag.id),"
-        "targetParent=target.parentId&&Yo.some((g)=>g.id===target.parentId&&!g.parentId)?target.parentId:void 0;"
-        f'if(rl==="into"){{if(isParent||targetParent||drag.parentId===target.id)return;'
-        f'{updater}(Yo.map((g)=>g.id===drag.id?{{...g,parentId:target.id}}:g));return}}'
-        "if(isParent&&targetParent)return;let moved={...drag};"
-        "if(targetParent)moved.parentId=targetParent;else delete moved.parentId;"
-        "let arr=Yo.filter((g)=>g.id!==drag.id),idx=arr.findIndex((g)=>g.id===target.id);"
-        f'if(idx<0)return;if(rl==="after")idx+=1;arr.splice(idx,0,moved),{updater}(arr)}}'
-    )
-    text = text.replace(drop_m.group(0), new_drop, 1)
-
-    mapped = once(text, MAP_RE, "grouped map")
-    d = mapped.groupdict()
-    g, it, frag, comp = d["g"], d["it"], d["frag"], d["comp"]
-    ren, drop, tog, ev = d["ren"], d["drop"], d["tog"], d["ev"]
-    menu, fin, can = d["menu"], d["fin"], d["can"]
-    over, leave, dropfn, row = d["over"], d["leave"], d["dropfn"], d["row"]
-    text = text.replace(mapped.group(0), f"gRows({d['list']}.grouped)", 1)
-
-    flat_re = re.compile(
-        rf"{d['list']}\.grouped\.flatMap\(\(\{{group:{g},items:{it}\}}\)=>{g}\.collapsed\?\[\]:{it}\)"
-    )
-    flat_m = once(text, flat_re, "grouped keyboard list")
-    text = text.replace(
-        flat_m.group(0),
-        f"{d['list']}.grouped.flatMap(({{group:{g},items:{it}}})=>{g}.collapsed||gHidden({d['list']}.grouped,{g})?[]:{it})",
-        1,
-    )
-
-    del_m = once(
-        text,
-        re.compile(r"function (\w+)\(e,t\)\{return e\.filter\(\(n\)=>n\.id!==t\)\}"),
-        "delete group helper",
-    )
-    new_del = (
-        f"function {del_m.group(1)}(e,t){{return e.filter((n)=>n.id!==t).map((n)=>{{"
-        "if(n.parentId!==t)return n;let c={...n};return delete c.parentId,c})}"
-    )
-    text = text.replace(del_m.group(0), new_del, 1)
-
-    helpers = (
-        f"function gZone(el,y,id){{let rows={groups_ref}.current||[],"
-        "drag=gDrag.current&&rows.find((g)=>g.id===gDrag.current.id),t=rows.find((g)=>g.id===id),"
-        "blocked=!!(t&&t.parentId)||!!(drag&&rows.some((g)=>g.parentId===drag.id)),"
-        "r=el.getBoundingClientRect(),p=(y-r.top)/Math.max(r.height,1);"
-        'if(blocked)return p<.5?"before":"after";return p<.2?"before":p>.8?"after":"into"}'
-        f"function gHidden(rows,g){{if(!g.parentId)return!1;let p=rows.find((r)=>r.group.id===g.parentId);return!!(p&&p.group.collapsed)}}"
-        f"function gHead({g},{it},extra){{return m({comp},{{name:{g}.name,collapsed:{g}.collapsed,count:{it}.length+extra.length,"
-        f"isRenaming:{ren}==={g}.id,isDropTarget:{drop}?.kind===\"group\"&&{drop}.groupId==={g}.id,"
-        f"onToggleCollapsed:()=>{{if(gSkipClick.current){{gSkipClick.current=!1;return}}{tog}({g})}},"
-        f"onContextMenu:({ev})=>{menu}({ev},{g}),"
-        f"onFinishRename:({ev})=>{fin}({g}.id,{ev}),onCancelRename:()=>{can}(null),"
-        f"onDragOver:({ev})=>{{if(gDrag.current){{gOver({ev},{g}.id);return}}{over}({ev},{{kind:\"group\",groupId:{g}.id}})}},"
-        f"onDragLeave:({ev})=>{{if(gDrag.current){{gLeave({ev},{g}.id);return}}{leave}({ev},{{kind:\"group\",groupId:{g}.id}})}},"
-        f"onDrop:({ev})=>{{if(gDrag.current){{gDrop({ev},{g}.id);return}}{dropfn}({ev},{{kind:\"group\",groupId:{g}.id}})}},"
-        f"draggable:{ren}!=={g}.id,onDragStart:({ev})=>gStart({ev},{g}.id),"
-        "onDragEnd:()=>{gClear();setTimeout(()=>{gSkipClick.current=!1},50)},"
-        f"reorderEdge:gEdge&&gEdge.id==={g}.id?gEdge.edge:void 0,activity:gTone([...{it},...extra])}})}}"
-        f"function gRows(rows){{let top=rows.filter(({{group:g}})=>!g.parentId||!rows.some((r)=>r.group.id===g.parentId)),"
-        f"kids=(id)=>rows.filter(({{group:g}})=>g.parentId===id);"
-        f"return top.map(({{group:{g},items:{it}}})=>{{let ch=kids({g}.id),extra=ch.flatMap((c)=>c.items);"
-        f"return k({frag},{{children:[gHead({g},{it},extra),!{g}.collapsed&&k(\"div\",{{className:\"group-nest\",children:["
-        f"ch.map(({{group:cu,items:ci}})=>k({frag},{{children:[gHead(cu,ci,[]),!cu.collapsed&&ci.map({row})]}},cu.id)),"
-        f"{it}.map({row})]}})]}},{g}.id)}})}}"
-    )
-    anchor = "function gTone("
-    if text.count(anchor) != 1:
-        fail("gTone anchor is not unique")
-    text = text.replace(anchor, helpers + anchor, 1)
-
-    return patch_group_schema(text, "webview")
-
-
 GROUP_SCHEMA_RE = re.compile(
-    r"\{id:(\w+)\(\),name:[^{}]*?collapsed:\w+\(\)\.catch\(!1\),"
+    r"id:(\w+)\(\),name:[^{}]*?collapsed:\w+\(\)\.catch\(!1\),"
     r"sessionIds:\w+\(\w+\(\)\)\.default\(\(\)=>\[\]\)\.catch\(\(\)=>\[\]\)"
 )
 GROUP_DEST_RE = re.compile(
@@ -328,26 +719,97 @@ GROUP_PUSH_RE = re.compile(
 PARENT_CLEAN = (
     "let gids=new Set(t.map((g)=>g.id));for(let g of t)if(g.parentId&&!gids.has(g.parentId))g.parentId=void 0;"
     "let used=new Set(t.map((g)=>g.parentId).filter(Boolean));for(let g of t)if(used.has(g.id))g.parentId=void 0;"
-    "return t.map((g)=>{let o={id:g.id,name:g.name,collapsed:g.collapsed,sessionIds:g.sessionIds};"
-    "if(g.parentId)o.parentId=g.parentId;return o})}"
 )
 
 
-def patch_group_schema(text: str, label: str) -> str:
+def patch_webview_group_schema(text: str) -> str:
+    """The webview must accept and keep parentId."""
+    if ",parentId:" in text[text.find("sessionIds:"):text.find("sessionIds:") + 400]:
+        return text
+    schema = once(text, GROUP_SCHEMA_RE, "webview group schema")
+    text = text.replace(
+        schema.group(0), schema.group(0) + f",parentId:{schema.group(1)}().optional()", 1
+    )
+    return text
+
+
+WEBVIEW_GROUP_DEST_RE = re.compile(
+    r"let\{id:l,name:(\w),collapsed:(\w),sessionIds:(\w)\}=(\w)\.data"
+)
+WEBVIEW_GROUP_PUSH_RE = re.compile(
+    r"t\.push\(\{id:l,name:(\w),collapsed:(\w),sessionIds:(\w)\}\)\}return t\}"
+)
+
+
+def patch_webview_group_push(text: str) -> str:
+    """The list normalizer rebuilds every group, so parentId has to be carried over.
+
+    Without this the store drops parentId before saving and right after the state
+    update, so nesting never shows up and never reaches the extension host.
+    """
+    # 2.1.337 folds the destructure and the push into one normalizer.
+    # Older builds split them, so either shape is accepted.
+    if "parentId:gParent" in text:
+        return text
+    folded = re.search(
+        r"let\{id:l,name:(\w),collapsed:(\w),sessionIds:(\w)\}=\w+\.data.{0,400}?"
+        r"t\.push\(\{id:l,name:\1,collapsed:\2,sessionIds:\w+\}\)",
+        text,
+    )
+    if folded:
+        text = text.replace(
+            f"let{{id:l,name:{folded.group(1)},collapsed:{folded.group(2)},sessionIds:{folded.group(3)}}}",
+            f"let{{id:l,name:{folded.group(1)},collapsed:{folded.group(2)},"
+            f"sessionIds:{folded.group(3)},parentId:gParent}}",
+            1,
+        )
+        push = once(text, WEBVIEW_GROUP_PUSH_RE, "webview group push")
+        text = text.replace(
+            push.group(0),
+            push.group(0) + "if(gParent)t[t.length-1].parentId=gParent;",
+            1,
+        )
+        return text
+    dest = once(text, WEBVIEW_GROUP_DEST_RE, "webview group destructure")
+    text = text.replace(
+        dest.group(0),
+        f"let{{id:l,name:{dest.group(1)},collapsed:{dest.group(2)},"
+        f"sessionIds:{dest.group(3)},parentId:gParent}}={dest.group(4)}.data",
+        1,
+    )
+    push = once(text, WEBVIEW_GROUP_PUSH_RE, "webview group push")
+    text = text.replace(
+        push.group(0),
+        push.group(0) + "if(gParent)t[t.length-1].parentId=gParent;",
+        1,
+    )
+    return text
+
+
+def patch_host_group_schema(text: str) -> str:
     """Keep parentId when the group list is parsed and saved."""
-    schema = once(text, GROUP_SCHEMA_RE, f"{label} group schema")
-    text = text.replace(schema.group(0), schema.group(0) + f",parentId:{schema.group(1)}().optional()", 1)
-    dest = once(text, GROUP_DEST_RE, f"{label} group destructure")
+    if "if(pp)t[t.length-1].parentId=pp;" in text:
+        return text
+    if "parentId:pp" in text and "if(pp)" not in text:
+        # An earlier run kept the field and dropped the line that copies it.
+        pushed = once(text, GROUP_PUSH_RE, "host group push")
+        return text.replace(pushed.group(0), pushed.group(0) + "if(pp)t[t.length-1].parentId=pp;", 1)
+    schema = once(text, GROUP_SCHEMA_RE, "host group schema")
+    text = text.replace(
+        schema.group(0), schema.group(0) + f",parentId:{schema.group(1)}().optional()", 1
+    )
+    dest = once(text, GROUP_DEST_RE, "host group destructure")
     text = text.replace(
         dest.group(0),
         f"let{{id:l,name:{dest.group(1)},collapsed:{dest.group(2)},sessionIds:{dest.group(3)},parentId:pp}}=a.data",
         1,
     )
-    push = once(text, GROUP_PUSH_RE, f"{label} group push")
+    push = once(text, GROUP_PUSH_RE, "host group push")
     text = text.replace(
         push.group(0),
-        f"t.push({{id:l,name:{push.group(1)},collapsed:{push.group(2)},sessionIds:{push.group(3)},...pp?{{parentId:pp}}:{{}}}})}}"
-        + PARENT_CLEAN,
+        push.group(0).replace(
+            "}return t}", "if(pp)t[t.length-1].parentId=pp;}" + PARENT_CLEAN + "return t}", 1
+        ),
         1,
     )
     return text
@@ -359,7 +821,10 @@ def apply_host_parent_store(text: str) -> str:
         return text
     set_m = once(
         text,
-        re.compile(r"async setSessionGroups\((\w)\)\{await this\.context\.globalState\.update\(this\.sessionGroupsKey\(\),\1\)\}"),
+        re.compile(
+            r"async setSessionGroups\((\w)\)\{await this\.context\.globalState\.update"
+            r"\(this\.sessionGroupsKey\(\),\1\)\}"
+        ),
         "host setSessionGroups",
     )
     v = set_m.group(1)
@@ -372,7 +837,10 @@ def apply_host_parent_store(text: str) -> str:
     )
     get_m = once(
         text,
-        re.compile(r"getSessionGroups\(\)\{return (\$?\w+)\(this\.context\.globalState\.get\(this\.sessionGroupsKey\(\)\)\)\}"),
+        re.compile(
+            r"getSessionGroups\(\)\{return (\$?\w+)\(this\.context\.globalState\.get"
+            r"\(this\.sessionGroupsKey\(\)\)\)\}"
+        ),
         "host getSessionGroups",
     )
     parse = get_m.group(1)
@@ -387,474 +855,400 @@ def apply_host_parent_store(text: str) -> str:
     return text
 
 
+def node_binary() -> str | None:
+    """launchd runs with a minimal PATH, so also look in the usual install spots."""
+    candidates = [
+        shutil.which("node"),
+        str(HOME / ".local/node/bin/node"),
+        "/opt/homebrew/bin/node",
+        "/usr/local/bin/node",
+        "/usr/bin/node",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return candidate
+    return None
+
+
+def check_js(text: str) -> str | None:
+    """Parse text with node without touching the bundle. None means it parses.
+
+    node --check only reads files. The candidate goes to a temp file, and the
+    bundle on disk is written later, only after this passes.
+    """
+    node = node_binary()
+    if node is None:
+        return "node not found"
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(prefix="reapply-check-", suffix=".js")
+    os.close(fd)
+    try:
+        Path(tmp).write_text(text, encoding="utf-8")
+        proc = subprocess.run([node, "--check", tmp], capture_output=True, text=True)
+    finally:
+        os.remove(tmp)
+    if proc.returncode != 0:
+        return (proc.stderr or proc.stdout or "node --check failed")[-400:]
+    return None
+
+
+def write_js(js_path: Path, text: str) -> None:
+    err = check_js(text)
+    if err == "node not found":
+        print("node not found anywhere, skipped the --check validation")
+    elif err:
+        fail("node --check failed, file left untouched:\n" + err)
+    backup(js_path)
+    js_path.write_text(text, encoding="utf-8")
+
+
+def apply_named(text: str, steps: list[tuple[str, object]]) -> tuple[str, list[tuple[str, str]]]:
+    """Apply each step on its own. A failed step keeps the text from before it."""
+    rows: list[tuple[str, str]] = []
+    for name, fn in steps:
+        try:
+            text = fn(text)
+            rows.append((name, "OK"))
+        except PatchError as exc:
+            rows.append((name, f"FAIL {exc}"))
+    return text, rows
+
+
+WEBVIEW_STEPS = [
+    ("webview groups", patch_webview_groups),
+    ("webview schema", patch_webview_group_schema),
+    ("webview parent push", patch_webview_group_push),
+    ("session time", apply_session_time),
+    ("handoff", apply_handoff),
+]
+
+
+def patch_js(js_path: Path) -> tuple[str, list[tuple[str, str]]]:
+    text = js_path.read_text(encoding="utf-8")
+    if JS_MARKER in text:
+        if V2_MARKER in text:
+            return "js already patched (v2)", [(name, "OK") for name, _fn in WEBVIEW_STEPS]
+        raise PatchError(
+            "this bundle carries an older patch (no v2 marker). Restore the pristine "
+            "webview/index.js from the .bak file and run again."
+        )
+    updated, rows = apply_named(text, WEBVIEW_STEPS)
+    if updated == text:
+        return "js unchanged", rows
+    updated = updated.replace(V2_MARKER, "", 1)
+    updated = V2_MARKER + updated
+    write_js(js_path, updated)
+    return "js patched (v2)", rows
+
+
 def apply_model_per_session(text: str) -> str:
-    """Model picker changes only this session. No write to ~/.claude/settings.json."""
+    """Stop the chosen model from being written into ~/.claude/settings.json.
+
+    The host applies a model pick by writing the user settings file and pushing
+    the result to every channel. Passing true as the third argument makes it
+    push to this channel only, so the file on disk is left alone and the next
+    session keeps whatever model it had.
+    """
     if "/*per-session-model*/" in text:
         return text
-    m = once(
+    call = once(
         text,
         re.compile(
-            r'let (\w)=await this\.writeUserSettingsAndPush\((\w),\{model:(\w)\.value==="default"\?null:\3\.value\}\);'
-            r'return\{type:"set_model_response"'
+            'let\\ (\\w)=await\\ this\\.writeUserSettingsAndPush\\((\\w),\\{model:(\\w)\\.value==="default"\\?null:\\3\\.value\\},!1,"userSettings",(\\w)\\)\\.finally\\('
         ),
-        "host set_model",
+        "set_model call",
     )
-    v, ch, req = m.group(1), m.group(2), m.group(3)
-    new = (
-        f'let {v}=await this.writeUserSettingsAndPush({ch},{{model:{req}.value==="default"?null:{req}.value}},!0/*per-session-model*/);'
-        'return{type:"set_model_response"'
-    )
-    return text.replace(m.group(0), new, 1)
+    return text[: call.start()] + (
+        f"let {call.group(1)}=await this.writeUserSettingsAndPush({call.group(2)},"
+        f"{{model:{call.group(3)}.value===\"default\"?null:{call.group(3)}.value}},!0/*per-session-model*/,\"userSettings\",{call.group(4)}).finally("
+    ) + text[call.end():]
 
 
 def apply_model_memory(text: str) -> str:
-    """Remember each session's model in globalState and give it back when the session opens."""
+    """Remember each session's model and hand it back when that session resumes.
+
+    The CLI forgets the model as soon as the channel closes, and the next launch
+    reads the shared settings file. The pick is kept in globalState "sessionModels"
+    keyed by session id. A pending pick waits until sessionIdArrived. A known id
+    is replayed once the channel object exists, through the same setModel the
+    picker uses. The replay is skipped when this channel just sent that model,
+    which is what gModelSent records.
+    """
     if "gRememberModel(" in text:
         return text
-    set_m = once(
+    if "/*per-session-model*/" not in text:
+        fail("model memory depends on the per-session model patch")
+    call = once(
         text,
         re.compile(
-            r'let \w=await this\.writeUserSettingsAndPush\((\w),\{model:(\w)\.value==="default"\?null:\2\.value\},!0/\*per-session-model\*/\);'
+            r'let (\w)=await this\.writeUserSettingsAndPush\((\w),\{model:(?P<mv>\w)\.value==="default"\?null:(?P=mv)\.value\},!0/\*per-session-model\*/,"userSettings",(\w)\)\.finally\('
         ),
-        "per-session set_model",
+        "per-session set_model call",
     )
-    ch, req = set_m.group(1), set_m.group(2)
-    text = text.replace(set_m.group(0), set_m.group(0) + f"this.gRememberModel({ch},{req}.value);", 1)
-
+    text = (
+        text[: call.end()]
+        + f"this.gRememberModel({call.group(2)},{call.group(3)}.value),"
+        + text[call.end():]
+    )
     arrived = once(
         text,
         re.compile(r"sessionIdArrived\((\w),(\w),(\w)\)\{\2\.sessionId=\3,"),
-        "sessionIdArrived",
+        "session id arrival",
     )
-    c, sid = arrived.group(2), arrived.group(3)
-    text = text.replace(arrived.group(0), arrived.group(0) + f"this.gFlushModel({c},{sid}),", 1)
-
+    text = (
+        text[: arrived.end()]
+        + f"this.gFlushModel({arrived.group(1)}),"
+        # gFlushModel looks the channel up, because the first argument here is
+        # the channel key and the third is the session id.
+        + text[arrived.end():]
+    )
     opened = once(
         text,
         re.compile(r"this\.channels\.set\((\w),(\w+)\),this\.pendingChannels\.delete\(\1\),"),
         "channel opened",
     )
-    text = text.replace(opened.group(0), opened.group(0) + f"this.gRestoreModel({opened.group(2)}),", 1)
-
+    text = (
+        text[: opened.end()]
+        + f"this.gRestoreModel({opened.group(2)}),"
+        + text[opened.end():]
+    )
+    anchor = once(
+        text,
+        re.compile(r'async setModel\(\w,\w\)\{if\(typeof \w!=="object"'),
+        "setModel method",
+    )
     methods = (
-        'gModelStore(){return this.settings.context.globalState}'
-        'gSaveModel(sid,m){let st=this.gModelStore(),map={...st.get("sessionModels")||{}};'
-        'if(m===null||m===void 0||m==="default")delete map[sid];else map[sid]={model:m,at:Date.now()};'
-        'let ks=Object.keys(map);if(ks.length>500){ks.sort((a,b)=>map[a].at-map[b].at);for(let k of ks.slice(0,ks.length-500))delete map[k]}'
-        'st.update("sessionModels",map).then(void 0,(x)=>this.logger.warn(`save session model failed: ${x}`))}'
-        'gRememberModel(ch,m){let c=this.channels.get(ch);if(!c)return;if(c.sessionId)this.gSaveModel(c.sessionId,m);else c.gPendingModel=m}'
-        'gFlushModel(c,sid){if(c.gPendingModel===void 0)return;let m=c.gPendingModel;c.gPendingModel=void 0;this.gSaveModel(sid,m)}'
-        'gRestoreModel(c){let sid=c.sessionId;if(!sid)return;let gm=(this.gModelStore().get("sessionModels")||{})[sid];'
-        'if(gm&&gm.model)c.query.applyFlagSettings({model:gm.model}).catch((x)=>this.logger.warn(`restore session model failed: ${x}`))}'
+        "gModelStore(){return this.context?.globalState}"
+        "gSaveModel(sid,m){let st=this.gModelStore();if(!st)return;let map={...st.get(\"sessionModels\")||{}};"
+        "if(m===\"default\")delete map[sid];else map[sid]={model:m,at:Date.now()};let ks=Object.keys(map);"
+        "if(ks.length>500)for(let k of ks.sort((a,b)=>(map[a].at||0)-(map[b].at||0)).slice(0,ks.length-500))delete map[k];"
+        "st.update(\"sessionModels\",map).then(void 0,(x)=>this.logger.warn(`save session model failed: ${x}`))}"
+        "gRememberModel(key,m){if(!m)return;"
+        "let ch=this.channels.get(key??\"\")??this.pendingChannels.get(key??\"\");"
+        "if(ch)this.gModelSent.set(ch,m);let sid=ch?.sessionId;"
+        "if(sid)this.gSaveModel(sid,m);else if(ch)this.gPendingModel.set(ch,m)}"
+        "gFlushModel(key){let ch=this.channels.get(key)??this.pendingChannels.get(key);"
+        "let m=this.gPendingModel.get(ch);if(m===void 0||!ch?.sessionId)return;"
+        "this.gPendingModel.delete(ch),this.gSaveModel(ch.sessionId,m)}"
+        "gRestoreModel(c){let sid=c.sessionId;if(!sid)return;"
+        "let gm=(this.gModelStore()?.get(\"sessionModels\")||{})[sid];"
+        "if(!gm||!gm.model||gm.model===\"default\")return;if(this.gModelSent.get(c)===gm.model)return;"
+        "this.gModelSent.set(c,gm.model);let key=[...this.channels.entries()].find((e)=>e[1]===c)?.[0];"
+        "if(key===void 0)return;"
+        "this.setModel(key,{value:gm.model}).catch((x)=>this.logger.warn(`restore session model failed: ${x}`))}"
+        "gPendingModel=new Map;gModelSent=new Map;"
     )
-    anchor = once(text, re.compile(r"async setModel\(\w,\w\)\{if\(typeof \w!==\"object\""), "host setModel method")
-    return text.replace(anchor.group(0), methods + anchor.group(0), 1)
+    # The anchor is a method. A field inserted before it needs a semicolon,
+    # because the previous member may itself be a method with no terminator.
+    return text[: anchor.start()] + ";" + methods + text[anchor.start():]
+
+def host_steps(text: str) -> list[tuple[str, object]]:
+    steps: list[tuple[str, object]] = []
+    if "if(pp)t[t.length-1].parentId=pp;" not in text:
+        steps.append(("host schema", patch_host_group_schema))
+    else:
+        steps.append(("host schema", lambda src: src))
+    steps.append(("host parent store", apply_host_parent_store))
+    steps.append(("model per session", apply_model_per_session))
+    steps.append(("model memory", apply_model_memory))
+    steps.append(("host snapshot", apply_host_snapshot))
+    return steps
 
 
-def patch_host(path: Path) -> str:
+def patch_host(path: Path) -> tuple[str, list[tuple[str, str]]]:
     text = path.read_text(encoding="utf-8")
-    updated = text if "parentId:pp" in text else patch_group_schema(text, "host")
-    updated = apply_host_parent_store(updated)
-    updated = apply_model_per_session(updated)
-    updated = apply_model_memory(updated)
+    updated, rows = apply_named(text, host_steps(text))
     if updated == text:
-        return "host already patched"
+        return "host already patched", rows
     write_js(path, updated)
-    return "host patched"
+    return "host patched", rows
 
 
-def apply_nest_menu(text: str) -> str:
-    """Group right-click menu: move into another group, or back to top level."""
-    text = text.replace('p<.28?"before":p>.72?"after"', 'p<.2?"before":p>.8?"after"', 1)
-    if "function gNestMenu" in text:
+def global_state() -> dict:
+    """Read the Claude globalState. The database is copied first and never written."""
+    src = HOME / "Library/Application Support/Code/User/globalStorage/state.vscdb"
+    if not src.exists():
+        return {}
+    import sqlite3
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(prefix="state-ro-", suffix=".vscdb")
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp)
+        con = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
+        try:
+            row = con.execute(
+                "SELECT value FROM ItemTable WHERE key=?", ("Anthropic.claude-code",)
+            ).fetchone()
+        finally:
+            con.close()
+    finally:
+        os.remove(tmp)
+    if not row:
+        return {}
+    raw = row[0].decode() if isinstance(row[0], bytes) else row[0]
+    data = json.loads(raw)
+    return data if isinstance(data, dict) else {}
+
+
+def snapshot_groups() -> None:
+    """Copy id, name, parentId, sessionIds and order, per working directory."""
+    data = global_state()
+    dirs: dict[str, list] = {}
+    for key, value in data.items():
+        if not key.startswith("sessionGroups:") or not isinstance(value, list):
+            continue
+        cwd = key.split(":", 1)[1]
+        parents = data.get("sessionGroupParents:" + cwd)
+        if not isinstance(parents, dict):
+            parents = {}
+        groups = []
+        for index, group in enumerate(value):
+            if not isinstance(group, dict) or "id" not in group:
+                continue
+            parent = group.get("parentId") or parents.get(group["id"])
+            groups.append({
+                "id": group.get("id"),
+                "name": group.get("name"),
+                "parentId": parent or None,
+                "sessionIds": list(group.get("sessionIds") or []),
+                "order": index,
+            })
+        dirs[cwd] = groups
+    if not dirs:
+        print("snapshot: no session groups in globalState")
+        return
+    history = {"kept": []}
+    if SNAPSHOT.exists():
+        try:
+            history = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            history = {"kept": []}
+    kept = history.get("kept") if isinstance(history, dict) else []
+    if not isinstance(kept, list):
+        kept = []
+    kept.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "dirs": dirs})
+    SNAPSHOT.write_text(
+        json.dumps({"kept": kept[-SNAPSHOT_KEEP:]}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    print(f"snapshot {SNAPSHOT.name} ({len(dirs)} dirs)")
+
+
+SNAPSHOT_RESTORE = (
+    'let gSnap=null;try{gSnap=JSON.parse(require("fs").readFileSync('
+    + json.dumps(str(SNAPSHOT))
+    + ',"utf8"))}catch(e){gSnap=null}'
+    "function gFill(rows,cwd){if(!gSnap||!Array.isArray(rows))return rows;"
+    "let kept=Array.isArray(gSnap.kept)?gSnap.kept:[],hit=null;"
+    "for(let i=kept.length-1;i>=0&&!hit;i--){let d=kept[i]&&kept[i].dirs&&kept[i].dirs[cwd];"
+    "if(Array.isArray(d)&&d.length)hit=d}if(!hit)return rows;let by={};for(let g of hit)by[g.id]=g;"
+    "return rows.map((g)=>{let s=by[g.id];if(!s)return g;let o={...g};"
+    "if(!o.parentId&&s.parentId)o.parentId=s.parentId;"
+    "if(Array.isArray(s.sessionIds)){let have=new Set(o.sessionIds||[]),add=s.sessionIds.filter((id)=>!have.has(id));"
+    "if(add.length)o.sessionIds=[...(o.sessionIds||[]),...add]}return o})}"
+)
+
+
+def apply_host_snapshot(text: str) -> str:
+    """When a saved group lost parentId or a session, copy the missing piece from the snapshot."""
+    if "function gFill(" in text:
         return text
-    drop_m = once(
-        text,
-        re.compile(r"function gDrop\(ue,Dt\)\{let Sn=gDrag\.current,Yo=(\$?\w+)\.current;if\(!Sn\|\|!Yo\|\|!(\$?\w+)\|\|"),
-        "group drop for menu",
-    )
-    groups_ref, updater = drop_m.group(1), drop_m.group(2)
-    rename_m = once(
-        text,
-        re.compile(r'\{label:"Rename group",onSelect:\(\)=>\$?\w+\((\$?\w+)\.id\)\}'),
-        "rename group menu item",
-    )
-    text = text.replace(rename_m.group(0), rename_m.group(0) + f",...gNestMenu({rename_m.group(1)})", 1)
-    helper = (
-        f"function gNestMenu(g){{let rows={groups_ref}.current||[],items=[];if(!{updater})return items;"
-        "let hasKids=rows.some((r)=>r.parentId===g.id);"
-        'if(g.parentId)items.push({label:"移到顶层",separatorBefore:!0,'
-        f"onSelect:()=>{{let c={groups_ref}.current||[];{updater}(c.map((r)=>{{if(r.id!==g.id)return r;let o={{...r}};return delete o.parentId,o}}))}}}});"
-        "if(!hasKids)for(let t of rows){if(t.id===g.id||t.parentId||t.id===g.parentId)continue;"
-        "items.push({label:`放入「${t.name}」`,separatorBefore:items.length===0,"
-        f"onSelect:()=>{{let c={groups_ref}.current||[];{updater}(c.map((r)=>r.id===g.id?{{...r,parentId:t.id}}:r))}}}})}}"
-        "return items}"
-    )
-    anchor = "function gTone("
-    if text.count(anchor) != 1:
-        fail("gTone anchor is not unique")
-    return text.replace(anchor, helper + anchor, 1)
-
-
-def apply_session_time(text: str) -> str:
-    """Session rows show the absolute time of the last message, not "5m"."""
-    if "getFullYear()===n.getFullYear()" in text:
-        return text
-    m = once(
+    get_m = once(
         text,
         re.compile(
-            r"function (\w+)\((\w+)\)\{let \w+=Date\.now\(\)-\2,i=Math\.floor\(\w/1000\),"
-            r"o=Math\.floor\(i/60\),r=Math\.floor\(o/60\),s=Math\.floor\(r/24\),"
-            r"a=Math\.floor\(s/30\),l=Math\.floor\(s/365\);if\(l>0\)return`\$\{l\}y`;"
-            r"if\(a>0\)return`\$\{a\}mo`;if\(s>0\)return`\$\{s\}d`;if\(r>0\)return`\$\{r\}h`;"
-            r"if\(o>0\)return`\$\{o\}m`;return\"now\"\}"
+            r"getSessionGroups\(\)\{let raw=this\.context\.globalState\.get"
+            r"\(this\.sessionGroupsKey\(\)\),"
         ),
-        "relative time formatter",
+        "host getSessionGroups for snapshot",
     )
-    name, arg = m.group(1), m.group(2)
+    window = text[get_m.start(): get_m.start() + 2500]
+    ret = re.search(r"return (\S+?)\(raw\)\}", window)
+    if not ret:
+        fail("host getSessionGroups return not found")
+    parse = ret.group(1)
+    old = f"return {parse}(raw)}}"
     new = (
-        f"function {name}({arg}){{if(!Number.isFinite({arg}))return\"\";"
-        f"let d=new Date({arg}),p=(x)=>String(x).padStart(2,\"0\"),n=new Date();"
-        'return(d.getFullYear()===n.getFullYear()?"":d.getFullYear()+"-")'
-        '+p(d.getMonth()+1)+"-"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes())}'
+        'let gRows=gFill(raw,this.sessionGroupsKey().slice("sessionGroups:".length));'
+        f"return {parse}(gRows)}}"
     )
-    return text.replace(m.group(0), new, 1)
+    window = window.replace(old, new, 1)
+    # The helper is a plain statement, so it cannot sit between class methods.
+    # A function declaration at the end of the file is hoisted, and gSnap is
+    # only read when a group list is loaded, long after the file has run.
+    return text[: get_m.start()] + window + text[get_m.start() + 2500:] + SNAPSHOT_RESTORE
 
 
-def apply_group_drop_area(text: str) -> str:
-    """Drop a session anywhere inside a group, not only on its header."""
-    over_pat = "onDragOver:(ev)=>{if(ev.defaultPrevented||gDrag.current)return;"
-    drop_pat = "onDrop:(ev)=>{if(ev.defaultPrevented||gDrag.current)return;"
-    if over_pat in text:
-        text = text.replace(over_pat, over_pat + "ev.stopPropagation();")
-        text = text.replace(drop_pat, drop_pat + "ev.stopPropagation();")
-        return text
-    head = once(
-        text,
-        re.compile(
-            r'onDragOver:\((\w+)\)=>\{if\(gDrag\.current\)\{gOver\(\1,\w+\.id\);return\}'
-            r'(\w+)\(\1,\{kind:"group",groupId:\w+\.id\}\)\},'
-            r'onDragLeave:\(\1\)=>\{if\(gDrag\.current\)\{gLeave\(\1,\w+\.id\);return\}'
-            r'(\w+)\(\1,\{kind:"group",groupId:\w+\.id\}\)\},'
-            r'onDrop:\(\1\)=>\{if\(gDrag\.current\)\{gDrop\(\1,\w+\.id\);return\}'
-            r'(\w+)\(\1,\{kind:"group",groupId:\w+\.id\}\)\}'
-        ),
-        "group header session drop handlers",
-    )
-    over, leave, drop = head.group(2), head.group(3), head.group(4)
-    def area(gid):
-        return (
-            f'onDragOver:(ev)=>{{if(ev.defaultPrevented||gDrag.current)return;ev.stopPropagation();'
-            f'{over}(ev,{{kind:"group",groupId:{gid}}})}},'
-            f'onDragLeave:(ev)=>{leave}(ev,{{kind:"group",groupId:{gid}}}),'
-            f'onDrop:(ev)=>{{if(ev.defaultPrevented||gDrag.current)return;ev.stopPropagation();'
-            f'{drop}(ev,{{kind:"group",groupId:{gid}}})}}'
-        )
-    old_parent = 'k("div",{className:"group-nest",children:['
-    if text.count(old_parent) != 1:
-        fail("group nest container is not unique")
-    text = text.replace(
-        old_parent,
-        'k("div",{className:"group-nest",' + area("he.id") + ",children:[",
-        1,
-    )
-    old_child = "!cu.collapsed&&ci.map(pN)"
-    if text.count(old_child) != 1:
-        fail("child session list is not unique")
-    text = text.replace(
-        old_child,
-        '!cu.collapsed&&k("div",{className:"group-nest",' + area("cu.id") + ",children:ci.map(pN)})",
-        1,
-    )
-    return text
+def report(rows: list[tuple[str, str]]) -> list[str]:
+    failed = []
+    for name, status in rows:
+        mark = "OK" if status == "OK" else "FAIL"
+        detail = "" if status == "OK" else "  " + status[len("FAIL "):]
+        print(f"{mark:4}  {name}{detail}")
+        if status != "OK":
+            failed.append(name)
+    return failed
 
 
-def apply_session_sort(text: str) -> str:
-    """Sessions inside a group are ordered by last activity, newest first."""
-    if "(b.lastModifiedTime.value||0)-(a.lastModifiedTime.value||0)" in text:
-        return text
-    m = once(
-        text,
-        re.compile(
-            r"return\{grouped:(\w+)\.map\(\((\w+)\)=>\(\{group:\2,items:(\w+)\.get\(\2\.id\)\}\)\)"
-        ),
-        "grouped items builder",
-    )
-    groups, g, items = m.group(1), m.group(2), m.group(3)
-    new = (
-        f"return{{grouped:{groups}.map(({g})=>({{group:{g},"
-        f"items:({items}.get({g}.id)||[]).slice().sort((a,b)=>(b.lastModifiedTime.value||0)-(a.lastModifiedTime.value||0))}}))"
-    )
-    return text.replace(m.group(0), new, 1)
-
-
-def apply_hide_archived(text: str) -> str:
-    """Hide the Archived sessions block. The archive data stays on disk."""
-    if "hideArchived" in text:
-        return text
-    m = once(
-        text,
-        re.compile(r'(\w+)\.archived\.length>0&&k\('),
-        "archived block",
-    )
-    text = text.replace(
-        m.group(0), f"!1/*hideArchived*/&&k(", 1
-    )
-    flat = once(
-        text,
-        re.compile(r"\.\.\.(\w+)\?\[\]:(\w+)\.archived\]"),
-        "archived keyboard list",
-    )
-    text = text.replace(flat.group(0), "...[]]", 1)
-    return text
-
-
-def write_js(js_path: Path, text: str) -> None:
-    previous = js_path.read_text(encoding="utf-8")
-    backup(js_path)
-    js_path.write_text(text, encoding="utf-8")
-    check = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True)
-    if check.returncode != 0:
-        js_path.write_text(previous, encoding="utf-8")
-        fail("node --check failed, restored the previous file:\n" + check.stderr)
-
-
-def patch_js(js_path: Path) -> str:
-    text = js_path.read_text(encoding="utf-8")
-    if JS_MARKER in text:
-        updated = text if HANDOFF_MARKER in text else apply_handoff(text)
-        updated = apply_nest(updated)
-        updated = apply_nest_menu(updated)
-        updated = apply_session_time(updated)
-        updated = apply_group_drop_area(updated)
-        updated = apply_session_sort(updated)
-        updated = apply_hide_archived(updated)
-        if updated == text:
-            return "js already patched"
-        write_js(js_path, updated)
-        return "js nest patched"
-
-    mime_m = once(
-        text,
-        re.compile(r'var (\w+)="application/x-claude-code-session-rows"'),
-        "session mime",
-    )
-    mime = mime_m.group(1)
-
-    set_at = text.find(f".setData({mime},")
-    if set_at < 0:
-        fail("session drag setData not found")
-    window = text[max(0, set_at - 4000) : set_at]
-    hook_hits = list(
-        re.finditer(
-            r"let (\w+)=(\w+)\(null\),\[(\w+),(\w+)\]=(\w+)\(null\);function (\w+)\(\)\{\1\.current=null,\4\(null\)\}",
-            window,
-        )
-    )
-    if len(hook_hits) != 1:
-        fail(f"drag state hook: expected 1 match near setData, found {len(hook_hits)}")
-    hook = hook_hits[0]
-    drag_ref, use_ref, _drop_state, drop_setter, _use_state, clear_fn = hook.groups()
-    hook_src = hook.group(0)
-
-    before = window[: hook.start()]
-    updater_hits = list(
-        re.finditer(
-            r"function \w+\(\w+,\w+\)\{let \w+=(\w+)\.current;if\(!\w+\|\|!(\w+)\)return;",
-            before,
-        )
-    )
-    if not updater_hits:
-        fail("session group updater not found before drag state")
-    groups_ref, updater = updater_hits[-1].group(1), updater_hits[-1].group(2)
-
-    image_m = re.search(
-        rf"\.setData\({mime},\w+\),\w+\.dataTransfer\.effectAllowed=\"move\",(\w+)\(",
-        text,
-    )
-    if not image_m:
-        fail("drag image helper not found")
-    drag_image = image_m.group(1)
-
-    comp_m = once(
-        text,
-        re.compile(
-            r"function (\w+)\(\{name:e,collapsed:t,count:n,isRenaming:i=!1,isDropTarget:o=!1,"
-            r"onToggleCollapsed:r,onContextMenu:s,onFinishRename:a,onCancelRename:l,"
-            r"onDragOver:c,onDragLeave:d,onDrop:u,action:h\}\)\{let p=(\w+)\(null\),f=\2\(!0\);"
-        ),
-        "group header component",
-    )
-    comp, _comp_ref = comp_m.group(1), comp_m.group(2)
-
-    btn_m = once(
-        text,
-        re.compile(
-            r"className:`\$\{(\w+)\.groupHeader\} \$\{o\?\1\.dropTarget:\"\"\}`,onClick:i\?void 0:r,"
-            r"onContextMenu:i\?void 0:s,onDragEnter:i\?void 0:c,onDragOver:i\?void 0:c,"
-            r"onDragLeave:i\?void 0:d,onDrop:i\?void 0:u,"
-        ),
-        "group header button",
-    )
-    css_var = btn_m.group(1)
-
-    call_re = re.compile(
-        r'm\(' + re.escape(comp) + r',\{name:(?P<g>\w+)\.name,collapsed:(?P=g)\.collapsed,count:(?P<items>\w+)\.length,'
-        r'isRenaming:(?P<ren>\w+)===(?P=g)\.id,isDropTarget:(?P<drop>\w+)\?\.kind==="group"&&(?P=drop)\.groupId===(?P=g)\.id,'
-        r'onToggleCollapsed:\(\)=>(?P<tog>\w+)\((?P=g)\),onContextMenu:\((?P<ev>\w+)\)=>(?P<menu>\w+)\((?P=ev),(?P=g)\),'
-        r'onFinishRename:\((?P=ev)\)=>(?P<fin>\w+)\((?P=g)\.id,(?P=ev)\),onCancelRename:\(\)=>(?P<can>\w+)\(null\),'
-        r'onDragOver:\((?P=ev)\)=>(?P<over>\w+)\((?P=ev),\{kind:"group",groupId:(?P=g)\.id\}\),'
-        r'onDragLeave:\((?P=ev)\)=>(?P<leave>\w+)\((?P=ev),\{kind:"group",groupId:(?P=g)\.id\}\),'
-        r'onDrop:\((?P=ev)\)=>(?P<dropfn>\w+)\((?P=ev),\{kind:"group",groupId:(?P=g)\.id\}\)\}\)'
-    )
-    call_m = once(text, call_re, "group row call")
-    group, _items, renaming, _drop, toggle, ev, menu, finish, cancel, over, leave, drop = call_m.groups()
-
-    status_m = once(
-        text,
-        re.compile(
-            r"(\w+)=at\(\((\w+)\)=>\{if\(!\w+&&!\w+&&!\w+\)return;return \w+\(\w+\(\2,"
-        ),
-        "session status",
-    )
-    status_fn = status_m.group(1)
-
-    for name in ("gDrag", "gSkipClick", "gEdge", "setGEdge", "gClear", "gStart", "gOver", "gLeave", "gDrop", "gTone"):
-        if re.search(rf"\b{name}\b", text):
-            fail(f"injected name {name} already exists; refusing to patch")
-
-    injected = (
-        f"let {drag_ref}={use_ref}(null),gDrag={use_ref}(null),gSkipClick={use_ref}(!1),"
-        f"[{_drop_state},{drop_setter}]={_use_state}(null),[gEdge,setGEdge]={_use_state}(null);"
-        f"function {clear_fn}(){{{drag_ref}.current=null,{drop_setter}(null)}}"
-        "function gClear(){gDrag.current=null,setGEdge(null)}"
-        f"function gStart(ue,Dt){{if(!{updater}){{ue.preventDefault();return}}"
-        "ue.stopPropagation();"
-        "let Sn=`g-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,"
-        f"Yo={groups_ref}.current?.find((rc)=>rc.id===Dt);"
-        'ue.dataTransfer.setData("application/x-claude-code-group",Sn),'
-        "ue.dataTransfer.effectAllowed=\"move\",gDrag.current={nonce:Sn,id:Dt},"
-        f"gSkipClick.current=!0,{drag_image}(ue.dataTransfer,Yo?.name??\"Group\")}}"
-        "function gOver(ue,Dt){let Sn=gDrag.current;"
-        'if(!Sn||Sn.id===Dt||!ue.dataTransfer.types.includes("application/x-claude-code-group"))return;'
-        "ue.preventDefault(),ue.stopPropagation(),ue.dataTransfer.dropEffect=\"move\";"
-        "let Yo=ue.currentTarget.getBoundingClientRect(),"
-        'rc=ue.clientY<Yo.top+Yo.height/2?"before":"after";'
-        "setGEdge((rl)=>rl&&rl.id===Dt&&rl.edge===rc?rl:{id:Dt,edge:rc})}"
-        "function gLeave(ue,Dt){let Sn=ue.currentTarget.getBoundingClientRect();"
-        "if(ue.clientX>=Sn.left&&ue.clientX<Sn.right&&ue.clientY>=Sn.top&&ue.clientY<Sn.bottom)return;"
-        "setGEdge((Yo)=>Yo&&Yo.id===Dt?null:Yo)}"
-        f"function gDrop(ue,Dt){{let Sn=gDrag.current,Yo={groups_ref}.current;"
-        f'if(!Sn||!Yo||!{updater}||ue.dataTransfer.getData("application/x-claude-code-group")!==Sn.nonce){{gClear();return}}'
-        "ue.preventDefault(),ue.stopPropagation();"
-        "let rc=ue.currentTarget.getBoundingClientRect(),"
-        'rl=ue.clientY<rc.top+rc.height/2?"before":"after",'
-        "Wa=Yo.findIndex((Tm)=>Tm.id===Sn.id);"
-        "if(gClear(),Wa<0)return;"
-        "let Lzt=Yo.slice(),[hNe]=Lzt.splice(Wa,1),Tzt=Lzt.findIndex((NU)=>NU.id===Dt);"
-        f'if(Tzt<0)return;if(rl==="after")Tzt+=1;Lzt.splice(Tzt,0,hNe),{updater}(Lzt)}}'
-        f"function gTone(items){{let live=!1,done=!1;for(let s of items){{let x={status_fn}(s);"
-        'if(x==="running"||x==="waiting")live=!0;else if(x==="unread")done=!0}'
-        'return live?"live":done?"done":void 0}'
-    )
-
-    # hook.group(0) was matched inside `window`, whose start is offset. Replace the
-    # unique source string in the full file.
-    if text.count(hook_src) != 1:
-        fail("drag state hook string is not unique in the bundle")
-    text = text.replace(hook_src, injected, 1)
-
-    old_sig = (
-        "onDragOver:c,onDragLeave:d,onDrop:u,action:h}){let p="
-        + _comp_ref
-        + "(null),f="
-        + _comp_ref
-        + "(!0);"
-    )
-    new_sig = (
-        "onDragOver:c,onDragLeave:d,onDrop:u,action:h,draggable:b=!1,onDragStart:_,onDragEnd:x,reorderEdge:w,activity:v}){let p="
-        + _comp_ref
-        + "(null),f="
-        + _comp_ref
-        + "(!0);"
-    )
-    if text.count(old_sig) != 1:
-        fail("group header signature is not unique")
-    text = text.replace(old_sig, new_sig, 1)
-
-    old_btn = btn_m.group(0)
-    new_btn = (
-        "className:`${"
-        + css_var
-        + '.groupHeader} ${o?'
-        + css_var
-        + '.dropTarget:""} ${w==="before"?"reorder-before":""} ${w==="after"?"reorder-after":""} ${v==="live"?"group-live":""} ${v==="done"?"group-done":""}`,'
-        "draggable:b?!0:void 0,onDragStart:b?_:void 0,onDragEnd:b?x:void 0,onClick:i?void 0:r,"
-        "onContextMenu:i?void 0:s,onDragEnter:i?void 0:c,onDragOver:i?void 0:c,"
-        "onDragLeave:i?void 0:d,onDrop:i?void 0:u,"
-    )
-    if text.count(old_btn) != 1:
-        fail("group header button string is not unique")
-    text = text.replace(old_btn, new_btn, 1)
-
-    new_call = (
-        f"m({comp},{{name:{group}.name,collapsed:{group}.collapsed,count:{_items}.length,"
-        f"isRenaming:{renaming}==={group}.id,isDropTarget:{_drop}?.kind===\"group\"&&{_drop}.groupId==={group}.id,"
-        f"onToggleCollapsed:()=>{{if(gSkipClick.current){{gSkipClick.current=!1;return}}{toggle}({group})}},"
-        f"onContextMenu:({ev})=>{menu}({ev},{group}),"
-        f"onFinishRename:({ev})=>{finish}({group}.id,{ev}),"
-        f"onCancelRename:()=>{cancel}(null),"
-        f"onDragOver:({ev})=>{{if(gDrag.current){{gOver({ev},{group}.id);return}}{over}({ev},{{kind:\"group\",groupId:{group}.id}})}},"
-        f"onDragLeave:({ev})=>{{if(gDrag.current){{gLeave({ev},{group}.id);return}}{leave}({ev},{{kind:\"group\",groupId:{group}.id}})}},"
-        f"onDrop:({ev})=>{{if(gDrag.current){{gDrop({ev},{group}.id);return}}{drop}({ev},{{kind:\"group\",groupId:{group}.id}})}},"
-        f"draggable:{renaming}!=={group}.id,"
-        f"onDragStart:({ev})=>gStart({ev},{group}.id),"
-        "onDragEnd:()=>{gClear();setTimeout(()=>{gSkipClick.current=!1},50)},"
-        f"reorderEdge:gEdge&&gEdge.id==={group}.id?gEdge.edge:void 0,activity:gTone({_items})}})"
-    )
-    old_call = call_m.group(0)
-    if text.count(old_call) != 1:
-        fail("group row call is not unique")
-    text = text.replace(old_call, new_call, 1)
-
-    for label, pattern in (
-        ("ungrouped header", re.compile(r'name:"Ungrouped",collapsed:[^,]+,count:(\w+)\.ungrouped\.length')),
-        ("archived header", re.compile(r'name:"Archived sessions",collapsed:[^,]+,count:(\w+)\.archived\.length')),
-    ):
-        header = once(text, pattern, label)
-        collection = header.group(1)
-        field = "ungrouped" if "Ungrouped" in header.group(0) else "archived"
-        old_header = header.group(0)
-        if text.count(old_header) != 1:
-            fail(f"{label} is not unique")
-        text = text.replace(old_header, old_header + f",activity:gTone({collection}.{field})", 1)
-
-    text = apply_handoff(text)
-    text = apply_nest(text)
-    text = apply_nest_menu(text)
-    text = apply_session_time(text)
-    text = apply_group_drop_area(text)
-    text = apply_session_sort(text)
-    text = apply_hide_archived(text)
-
-    write_js(js_path, text)
-    return (
-        "js patched "
-        f"(component {comp}, groups {groups_ref}, updater {updater}, dragImage {drag_image})"
-    )
+def check_only() -> int:
+    ext = active_extension()
+    js_path = ext / "webview" / "index.js"
+    host_path = ext / "extension.js"
+    print(f"extension {ext.name}")
+    print("--check (no files written)")
+    web_rows = apply_named(js_path.read_text(encoding="utf-8"), WEBVIEW_STEPS)[1]
+    host_rows = apply_named(host_path.read_text(encoding="utf-8"), host_steps(host_path.read_text(encoding="utf-8")))[1]
+    failed = report(web_rows + host_rows)
+    web_text = apply_named(js_path.read_text(encoding="utf-8"), WEBVIEW_STEPS)[0]
+    host_text = apply_named(host_path.read_text(encoding="utf-8"), host_steps(host_path.read_text(encoding="utf-8")))[0]
+    for label, body in (("webview", web_text), ("host", host_text)):
+        err = check_js(body)
+        if err:
+            print(f"FAIL  node --check {label}")
+            print(err[:1500])
+            failed.append(f"node --check {label}")
+        else:
+            print(f"OK    node --check {label}")
+    return 1 if failed else 0
 
 
 def main() -> None:
+    if "--check" in sys.argv:
+        sys.exit(check_only())
     ext = active_extension()
     web = ext / "webview"
     js_path = web / "index.js"
     css_path = web / "index.css"
     if not js_path.exists() or not css_path.exists():
-        fail(f"webview bundle missing in {ext}")
+        print(f"BLOCKED: webview bundle missing in {ext}", file=sys.stderr)
+        notify(ext.name, ["webview bundle missing"])
+        sys.exit(1)
     print(f"extension {ext.name}")
     print(patch_css(css_path))
-    print(patch_js(js_path))
-    print(patch_host(ext / "extension.js"))
+    failed: list[str] = []
+    try:
+        message, rows = patch_js(js_path)
+        print(message)
+        failed.extend(report(rows))
+    except PatchError as exc:
+        print(f"BLOCKED: {exc}", file=sys.stderr)
+        failed.append(str(exc))
+    try:
+        message, rows = patch_host(ext / "extension.js")
+        print(message)
+        failed.extend(report(rows))
+    except PatchError as exc:
+        print(f"BLOCKED: {exc}", file=sys.stderr)
+        failed.append(str(exc))
+    if failed:
+        notify(ext.name, failed)
+        sys.exit(1)
+    try:
+        snapshot_groups()
+    except Exception as exc:
+        print(f"snapshot skipped: {exc}", file=sys.stderr)
     STAMP.write_text(ext.name + "\n", encoding="utf-8")
     print("done. Reload the VS Code window.")
 

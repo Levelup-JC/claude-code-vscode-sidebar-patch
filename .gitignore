@@ -3,4 +3,5 @@ __pycache__/
 *.bak*
 *.log
 applied-version.txt
+groups-snapshot.json
 .DS_Store
