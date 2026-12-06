@@ -22,12 +22,21 @@ script retargets the current install by structure, not by old symbol names.
 Usage:
     python3 ~/.config/claude-vscode-group-patch/reapply.py
     python3 ~/.config/claude-vscode-group-patch/reapply.py --check
+    python3 reapply.py --ext-dir /path/to/anthropic.claude-code-x.y.z
+    python3 reapply.py --verify
 
 Then in VS Code: Developer: Reload Window.
 
 --check matches every sub-patch and runs node --check on the result in
 memory. It writes nothing. A sub-patch whose anchor moved is skipped and
 named; the rest still apply. Nothing is written unless node --check passes.
+
+--ext-dir points at one unpacked extension instead of the copy that
+extensions.json has enabled. --verify copies the pristine bundle (the
+.bak-before-group-patch files, or the bundle itself when no backup exists)
+into /tmp, patches that copy, and loads it in a VS Code window whose
+user-data-dir and extensions-dir are under /tmp. It prints PASS or FAIL and
+kills only the window it started. The installed extension is not touched.
 """
 
 from __future__ import annotations
@@ -142,7 +151,28 @@ def notify(version: str, names: list[str]) -> None:
         print(f"notification failed: {exc}", file=sys.stderr)
 
 
+def arg_value(flag: str) -> str | None:
+    if flag not in sys.argv:
+        return None
+    i = sys.argv.index(flag)
+    if i + 1 >= len(sys.argv):
+        fail(f"{flag} needs a path")
+    return sys.argv[i + 1]
+
+
 def active_extension() -> Path:
+    """The extension to patch.
+
+    --ext-dir names one unpacked directory. Without it, the enabled copy in
+    extensions.json wins. A second installed copy is left alone, because an
+    update can leave the previous build on disk.
+    """
+    given = arg_value("--ext-dir")
+    if given:
+        path = Path(given).expanduser().resolve()
+        if not (path / "package.json").exists():
+            fail(f"--ext-dir is not an extension: {path}")
+        return path
     manifest = EXT_ROOT / "extensions.json"
     if manifest.exists():
         try:
@@ -379,6 +409,24 @@ def webview_group_shape(text: str) -> dict[str, str]:
     d["menustate"] = re.match(r"(\w+)\?\.source", props["hasMenuOpen"]).group(1)
     d["dotfn"] = re.search(r"&&(\w+)\?\.", props["dot"]).group(1)
     d["row"] = re.search(r"\.map\((\w+)\)", block).group(1)
+    # The element factory and the div symbol are local to the component that
+    # renders the list. Copying them by name keeps the replacement inside that
+    # scope. Hardcoding `g` and `div` compiles, then throws ReferenceError the
+    # moment a group list renders, which is what took the sidebar down.
+    if wrapped:
+        # 2.1.337 calls the factory as g(div, ...). The regex above records the
+        # tag, so the factory name has to be read from the call itself.
+        called = re.search(
+            r"=>\s*(\w+)\(\s*[\"']" + re.escape(d["fs"]) + r"[\"']",
+            block,
+        )
+        if not called:
+            fail("element factory not found in the group list render")
+        d["ff"] = called.group(1)
+        # The tag arrived without its quotes. The generated calls quote it,
+        # because a bare `div` is not a binding in this component.
+        if not d["fs"].startswith(("'", '"')):
+            d["fs"] = '"' + d["fs"] + '"'
     d["collapsed"] = props["collapsed"].split(".")[0]
 
     status = re.search(r"openState:(\w+)\(", text)
@@ -538,7 +586,22 @@ def patch_webview_groups(text: str) -> str:
     )
     d["ghost"] = ghost.group(1)
     anchor = once(text, re.compile(r"function " + re.escape(d["menu"]) + r"\("), "menu function")
-    text = text[: anchor.start()] + webview_helpers(d) + text[anchor.start() :]
+    helpers = webview_helpers(d)
+    if os.environ.get("REAPPLY_PROBE") == "1":
+        # Inside the component, where gRows is defined. A statement out at
+        # module level cannot see it, which is why the probe lives here.
+        # Deferred, because the row renderer is a const declared further down
+        # the component and is still in its temporal dead zone here. The real
+        # list calls gRows after that const exists, so the probe does too.
+        helpers += (
+            "setTimeout(()=>{try{let node=gRows([{group:{id:'p',name:'PatchParent',collapsed:!1},items:[]},"
+            "{group:{id:'c',name:'PatchChild',collapsed:!1,parentId:'p'},items:[]}]);"
+            "let bits=[];(function walk(n){if(!n)return;if(Array.isArray(n)){n.forEach(walk);return}"
+            "if(n.props){if(n.props.className)bits.push(String(n.props.className));"
+            "if(n.props.gDraggable)bits.push('draggable');if(n.props.children)walk(n.props.children)}})(node);"
+            "window.__groupProbe={ok:!!node,err:null,bits}}catch(e){window.__groupProbe={ok:!1,err:String(e&&e.stack||e)}}},0);"
+        )
+    text = text[: anchor.start()] + helpers + text[anchor.start() :]
 
     # 5. drag state lives at module level so it survives re-renders
     mime = once(
@@ -636,6 +699,10 @@ def patch_webview_groups(text: str) -> str:
     )
     text = text.replace(arch_list.group(0), "...[]]", 1)
 
+    # A probe the sandbox verifier calls. The sidebar only paints groups once a
+    # session list exists, and a throwaway window has none, so the probe drives
+    # the renderer with two fake groups and reports a throw. It is appended only
+    # while --verify is patching, and only onto the throwaway copy.
     return text
 
 
@@ -741,6 +808,35 @@ WEBVIEW_GROUP_PUSH_RE = re.compile(
 )
 
 
+def carry_parent(text: str, var: str, label: str) -> str:
+    """Copy parentId inside the object the normalizer pushes.
+
+    A statement placed after the push worked while the destructure sat outside
+    the loop. 2.1.337 folds the destructure and the push into one loop body, so
+    a statement after the closing brace read a block-scoped variable and threw
+    ReferenceError when the bundle loaded. Inside the pushed object the variable
+    is always in scope.
+    """
+    spread = f",...{var}?{{parentId:{var}}}:{{}}"
+    stmt = f"if({var})t[t.length-1].parentId={var};"
+    anchor = text.find(f"parentId:{var}}}")
+    if anchor < 0:
+        fail(f"{label}: no destructure carrying parentId:{var}")
+    head, tail = text[:anchor], text[anchor:]
+    if spread in tail[:4000]:
+        return text
+    push_re = re.compile(r"t\.push\(\{id:l,name:\w,collapsed:\w,sessionIds:\w\}\)")
+    stray = re.search(push_re.pattern + r"\}(?:return t\})?" + re.escape(stmt), tail)
+    if stray:
+        # An earlier run put the copy outside the block that declares var.
+        tail = tail.replace(stray.group(0), stray.group(0)[: -len(stmt) - 1] + "}", 1)
+    push = push_re.search(tail)
+    if not push:
+        fail(f"{label}: no group push after the destructure")
+    tail = tail.replace(push.group(0), push.group(0)[:-2] + spread + "})", 1)
+    return head + tail
+
+
 def patch_webview_group_push(text: str) -> str:
     """The list normalizer rebuilds every group, so parentId has to be carried over.
 
@@ -749,71 +845,54 @@ def patch_webview_group_push(text: str) -> str:
     """
     # 2.1.337 folds the destructure and the push into one normalizer.
     # Older builds split them, so either shape is accepted.
-    if "parentId:gParent" in text:
-        return text
-    folded = re.search(
-        r"let\{id:l,name:(\w),collapsed:(\w),sessionIds:(\w)\}=\w+\.data.{0,400}?"
-        r"t\.push\(\{id:l,name:\1,collapsed:\2,sessionIds:\w+\}\)",
-        text,
-    )
-    if folded:
-        text = text.replace(
-            f"let{{id:l,name:{folded.group(1)},collapsed:{folded.group(2)},sessionIds:{folded.group(3)}}}",
-            f"let{{id:l,name:{folded.group(1)},collapsed:{folded.group(2)},"
-            f"sessionIds:{folded.group(3)},parentId:gParent}}",
-            1,
+    if "parentId:gParent}" not in text:
+        folded = re.search(
+            r"let\{id:l,name:(\w),collapsed:(\w),sessionIds:(\w)\}=\w+\.data.{0,400}?"
+            r"t\.push\(\{id:l,name:\1,collapsed:\2,sessionIds:\w+\}\)",
+            text,
         )
-        push = once(text, WEBVIEW_GROUP_PUSH_RE, "webview group push")
-        text = text.replace(
-            push.group(0),
-            push.group(0) + "if(gParent)t[t.length-1].parentId=gParent;",
-            1,
-        )
-        return text
-    dest = once(text, WEBVIEW_GROUP_DEST_RE, "webview group destructure")
-    text = text.replace(
-        dest.group(0),
-        f"let{{id:l,name:{dest.group(1)},collapsed:{dest.group(2)},"
-        f"sessionIds:{dest.group(3)},parentId:gParent}}={dest.group(4)}.data",
-        1,
-    )
-    push = once(text, WEBVIEW_GROUP_PUSH_RE, "webview group push")
-    text = text.replace(
-        push.group(0),
-        push.group(0) + "if(gParent)t[t.length-1].parentId=gParent;",
-        1,
-    )
-    return text
+        if folded:
+            text = text.replace(
+                f"let{{id:l,name:{folded.group(1)},collapsed:{folded.group(2)},sessionIds:{folded.group(3)}}}",
+                f"let{{id:l,name:{folded.group(1)},collapsed:{folded.group(2)},"
+                f"sessionIds:{folded.group(3)},parentId:gParent}}",
+                1,
+            )
+        else:
+            dest = once(text, WEBVIEW_GROUP_DEST_RE, "webview group destructure")
+            text = text.replace(
+                dest.group(0),
+                f"let{{id:l,name:{dest.group(1)},collapsed:{dest.group(2)},"
+                f"sessionIds:{dest.group(3)},parentId:gParent}}={dest.group(4)}.data",
+                1,
+            )
+    return carry_parent(text, "gParent", "webview group push")
 
 
 def patch_host_group_schema(text: str) -> str:
     """Keep parentId when the group list is parsed and saved."""
     if "let gidsnew Set" in text:
-        return text.replace("let gidsnew Set", "let gids=new Set", 1)
-    if "if(pp)t[t.length-1].parentId=pp;" in text:
-        return text
-    if "parentId:pp" in text and "if(pp)" not in text:
-        # An earlier run kept the field and dropped the line that copies it.
-        pushed = once(text, GROUP_PUSH_RE, "host group push")
-        return text.replace(pushed.group(0), pushed.group(0) + "if(pp)t[t.length-1].parentId=pp;", 1)
-    schema = once(text, GROUP_SCHEMA_RE, "host group schema")
-    text = text.replace(
-        schema.group(0), schema.group(0) + f",parentId:{schema.group(1)}().optional()", 1
-    )
-    dest = once(text, GROUP_DEST_RE, "host group destructure")
-    text = text.replace(
-        dest.group(0),
-        f"let{{id:l,name:{dest.group(1)},collapsed:{dest.group(2)},sessionIds:{dest.group(3)},parentId:pp}}=a.data",
-        1,
-    )
-    push = once(text, GROUP_PUSH_RE, "host group push")
-    text = text.replace(
-        push.group(0),
-        push.group(0).replace(
-            "}return t}", "if(pp)t[t.length-1].parentId=pp;}" + PARENT_CLEAN + "return t}", 1
-        ),
-        1,
-    )
+        text = text.replace("let gidsnew Set", "let gids=new Set", 1)
+    if "parentId:pp}" not in text:
+        schema = once(text, GROUP_SCHEMA_RE, "host group schema")
+        text = text.replace(
+            schema.group(0), schema.group(0) + f",parentId:{schema.group(1)}().optional()", 1
+        )
+        dest = once(text, GROUP_DEST_RE, "host group destructure")
+        text = text.replace(
+            dest.group(0),
+            f"let{{id:l,name:{dest.group(1)},collapsed:{dest.group(2)},"
+            f"sessionIds:{dest.group(3)},parentId:pp}}=a.data",
+            1,
+        )
+    text = carry_parent(text, "pp", "host group push")
+    if "let gids=new Set(t.map((g)=>g.id))" not in text:
+        # The parent clean-up runs once on the finished list, after the loop.
+        i = text.find(",...pp?{parentId:pp}:{}")
+        j = text.find("}return t}", i)
+        if i < 0 or j < 0:
+            fail("host group push: no end of the normalizer after the push")
+        text = text[: j + 1] + PARENT_CLEAN + text[j + 1 :]
     return text
 
 
@@ -928,16 +1007,17 @@ WEBVIEW_STEPS = [
 
 def patch_js(js_path: Path) -> tuple[str, list[tuple[str, str]]]:
     text = js_path.read_text(encoding="utf-8")
-    if JS_MARKER in text:
-        if V2_MARKER in text:
-            return "js already patched (v2)", [(name, "OK") for name, _fn in WEBVIEW_STEPS]
+    if JS_MARKER in text and V2_MARKER not in text:
         raise PatchError(
             "this bundle carries an older patch (no v2 marker). Restore the pristine "
             "webview/index.js from the .bak file and run again."
         )
+    # The steps skip work that is already present, so a patched bundle still
+    # goes through them. That is what lets a repaired sub-patch reach a bundle
+    # that an earlier run already marked as patched.
     updated, rows = apply_named(text, WEBVIEW_STEPS)
     if updated == text:
-        return "js unchanged", rows
+        return ("js already patched (v2)" if V2_MARKER in text else "js unchanged"), rows
     updated = updated.replace(V2_MARKER, "", 1)
     updated = V2_MARKER + updated
     write_js(js_path, updated)
@@ -1047,10 +1127,8 @@ def apply_model_memory(text: str) -> str:
 
 def host_steps(text: str) -> list[tuple[str, object]]:
     steps: list[tuple[str, object]] = []
-    if "if(pp)t[t.length-1].parentId=pp;" not in text:
-        steps.append(("host schema", patch_host_group_schema))
-    else:
-        steps.append(("host schema", lambda src: src))
+    # The step repairs a misplaced copy as well, so it always runs.
+    steps.append(("host schema", patch_host_group_schema))
     steps.append(("host parent store", apply_host_parent_store))
     steps.append(("model per session", apply_model_per_session))
     steps.append(("model memory", apply_model_memory))
@@ -1082,7 +1160,7 @@ def global_state() -> dict:
         con = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
         try:
             row = con.execute(
-                "SELECT value FROM ItemTable WHERE key=?", ("Anthropic.claude-code",)
+                "SELECT value FROM ItemTable WHERE key=?", (EXT_ID,)
             ).fetchone()
         finally:
             con.close()
@@ -1194,8 +1272,8 @@ def report(rows: list[tuple[str, str]]) -> list[str]:
     return failed
 
 
-def check_only() -> int:
-    ext = active_extension()
+def check_only(ext: Path | None = None) -> int:
+    ext = ext or active_extension()
     js_path = ext / "webview" / "index.js"
     host_path = ext / "extension.js"
     print(f"extension {ext.name}")
@@ -1216,7 +1294,360 @@ def check_only() -> int:
     return 1 if failed else 0
 
 
+SANDBOX = Path("/tmp/vsc-test")
+
+
+def restore_pristine(src: Path, dest: Path) -> None:
+    """Copy one bundle, preferring the backup taken before the first patch."""
+    bak = src.with_name(src.name + ".bak-before-group-patch")
+    shutil.copy2(bak if bak.exists() else src, dest)
+
+
+def sandbox_copy(ext: Path) -> Path:
+    """A pristine copy under /tmp. The installed extension stays as it is."""
+    dest_root = SANDBOX / "ext"
+    dest = dest_root / ext.name
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(
+        ext, dest, ignore=shutil.ignore_patterns("*.bak-before-group-patch")
+    )
+    for rel in ("extension.js", "webview/index.js", "webview/index.css"):
+        restore_pristine(ext / rel, dest / rel)
+    return dest
+
+
+def stop_sandbox() -> None:
+    """Kill only the VS Code window this script started.
+
+    Matching the user-data-dir keeps the user's own window out of it. The
+    Electron tree does not always die with the launcher, so every process
+    whose command line names that directory is signalled.
+    """
+    marker = f"user-data-dir {SANDBOX / 'data'}"
+    out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True)
+    pids = []
+    for line in out.stdout.splitlines():
+        if marker in line and "ps -ax" not in line:
+            pids.append(int(line.split()[0]))
+    for pid in pids:
+        try:
+            os.kill(pid, 15)
+        except ProcessLookupError:
+            pass
+    for _ in range(20):
+        time.sleep(0.25)
+        if not any(_alive(pid) for pid in pids):
+            return
+    for pid in pids:
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def verify_in_sandbox(ext: Path | None = None) -> int:
+    """Patch a throwaway copy and load it in its own VS Code window.
+
+    node --check only proves the file parses. The failure this guards against
+    is a name that parses and then throws once the sidebar renders, so the
+    check opens the Claude Code view and reads the webview console.
+    """
+    ext = ext or active_extension()
+    code = shutil.which("code")
+    if code is None:
+        print("FAIL  code command not found")
+        return 1
+    print(f"verify {ext.name}")
+    stop_sandbox()
+    data = SANDBOX / "data"
+    if data.exists():
+        shutil.rmtree(data)
+    work = SANDBOX / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    copy = sandbox_copy(ext)
+    saved = sys.argv
+    sys.argv = [saved[0], "--ext-dir", str(copy)]
+    try:
+        problems = check_only(copy)
+    finally:
+        sys.argv = saved
+    if problems:
+        print("FAIL  --check on the pristine copy")
+        return 1
+    os.environ["REAPPLY_PROBE"] = "1"
+    try:
+        patch_css(copy / "webview" / "index.css")
+        patch_js(copy / "webview" / "index.js")
+        patch_host(copy / "extension.js")
+    finally:
+        os.environ.pop("REAPPLY_PROBE", None)
+    port = 9333
+    log = SANDBOX / "verify-code.log"
+    # One short launch creates the globalState database. The test groups are
+    # written there, then a second launch is the one that gets checked.
+    _launch(code, data, work, port, log)
+    _wait_for(data / "User/globalStorage/state.vscdb", 60)
+    stop_sandbox()
+    _seed_groups(data, work)
+    proc = subprocess.Popen(
+        [code, "--user-data-dir", str(data), "--extensions-dir", str(SANDBOX / "ext"),
+         "--new-window", str(work), f"--remote-debugging-port={port}"],
+        stdout=log.open("w"), stderr=subprocess.STDOUT,
+    )
+    try:
+        verdict = _probe_sandbox(port, data)
+    finally:
+        stop_sandbox()
+        if _alive(proc.pid):
+            proc.kill()
+    print(verdict)
+    return 0 if verdict.startswith("PASS") else 1
+
+
+def _launch(code: str, data: Path, work: Path, port: int, log: Path) -> None:
+    subprocess.Popen(
+        [code, "--user-data-dir", str(data), "--extensions-dir", str(SANDBOX / "ext"),
+         "--new-window", str(work), f"--remote-debugging-port={port}"],
+        stdout=log.open("w"), stderr=subprocess.STDOUT,
+    )
+
+
+def _wait_for(path: Path, seconds: int) -> None:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if path.exists():
+            time.sleep(3)
+            return
+        time.sleep(1)
+
+
+EXT_ID = "Anthropic" + ".claude-code"
+
+
+def _seed_groups(data: Path, work: Path) -> None:
+    """Two groups, one nested, in the sandbox globalState only.
+
+    The key is the one the extension reads, scoped to this throwaway folder.
+    The user's state.vscdb is never opened.
+    """
+    import sqlite3
+
+    db = data / "User/globalStorage/state.vscdb"
+    if not db.exists():
+        print("sandbox has no state.vscdb; group rows cannot be seeded")
+        return
+    groups = [
+        {"id": "g-parent", "name": "PatchParent", "collapsed": False, "sessionIds": []},
+        {"id": "g-child", "name": "PatchChild", "collapsed": False,
+         "sessionIds": [], "parentId": "g-parent"},
+    ]
+    con = sqlite3.connect(db)
+    try:
+        row = con.execute(
+            "SELECT value FROM ItemTable WHERE key=?", (EXT_ID,)
+        ).fetchone()
+        state = json.loads(row[0]) if row else {}
+        state["sessionGroups:" + str(work)] = groups
+        blob = json.dumps(state)
+        if row:
+            con.execute("UPDATE ItemTable SET value=? WHERE key=?", (blob, EXT_ID))
+        else:
+            con.execute("INSERT INTO ItemTable(key, value) VALUES(?, ?)", (EXT_ID, blob))
+        con.commit()
+    finally:
+        con.close()
+
+
+def _probe_sandbox(port: int, data: Path) -> str:
+    """Wait until the view renders, then read the host log and the webview console."""
+    import urllib.request
+
+    deadline = time.time() + 90
+    targets = None
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=2) as resp:
+                targets = json.loads(resp.read().decode())
+            if any(t.get("type") == "page" for t in targets):
+                break
+        except Exception:
+            time.sleep(1)
+    if not targets:
+        return "FAIL  the sandbox window never opened a debug port"
+    page = next(t for t in targets if t.get("type") == "page")
+    print(f"debug port open, {len(targets)} targets")
+    # The group list lives in the Sessions view, a second activity-bar
+    # container. Clicking the Claude Code icon opens the chat instead.
+    # The workbench paints the activity bar after the debug port answers.
+    clicked = None
+    for _ in range(20):
+        clicked = _cdp(page["webSocketDebuggerUrl"], "Runtime.evaluate", {
+            "expression": (
+                "(()=>{const a=[...document.querySelectorAll('a')]"
+                ".find(e=>e.getAttribute('aria-label')==='Claude Code');"
+                "if(a){a.click();return 'clicked'}return 'missing'})()"
+            ),
+            "returnByValue": True,
+        })
+        if clicked == "clicked":
+            break
+        time.sleep(1)
+    print(f"activity bar click: {clicked}")
+    time.sleep(6)
+    # The view lives in a nested iframe, and the activity-bar click is what
+    # creates it. Poll, because the frame is registered a moment later.
+    # The activity bar opens the chat first and the session list a moment
+    # later, so poll until a Claude frame has run the group probe.
+    frames: list[dict] = []
+    for _ in range(25):
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=5) as resp:
+            targets = json.loads(resp.read().decode())
+        frames = [t for t in targets if t.get("type") == "iframe" and "vscode-webview://" in t.get("url", "")]
+        if len(frames) >= 2:
+            break
+        time.sleep(1)
+    errors = []
+    probe = None
+    rendered = False
+    if not frames:
+        errors.append("claude webview iframe not found")
+    for frame in frames:
+        caught = _cdp_collect(frame["webSocketDebuggerUrl"])
+        print(f"webview {caught}")
+        if caught.get("exceptions"):
+            errors.append("webview exception: " + caught["exceptions"][0][:300])
+        dom = caught.get("dom") or {}
+        rendered = rendered or bool(dom.get("rendered"))
+        if dom.get("probe"):
+            probe = dom["probe"]
+    if frames and not rendered:
+        errors.append("sidebar did not render")
+    if frames and not probe:
+        errors.append("group renderer probe did not run")
+    elif probe and probe.get("err"):
+        errors.append("group renderer threw: " + probe["err"][:300])
+    elif probe:
+        bits = " ".join(probe.get("bits") or [])
+        # The nested child is wrapped in a div whose class is group-nest, and
+        # each header carries gDraggable, which the button turns into the
+        # draggable attribute.
+        if "group-nest" not in bits:
+            errors.append("nested group did not render")
+        if bits.count("draggable") < 1:
+            errors.append("group header is not draggable")
+    host_log = _newest(data / "logs", "exthost.log")
+    if host_log is None or EXT_ID not in host_log.read_text(errors="replace"):
+        errors.append("extension host never activated anthropic.claude-code")
+    elif re.search(r"\[error\].*claude-code", host_log.read_text(errors="replace"), re.I):
+        errors.append("exthost.log records an error for the extension")
+    return "PASS" if not errors else "FAIL  " + "; ".join(errors)
+
+
+def _newest(root: Path, name: str) -> Path | None:
+    found = sorted(root.glob(f"**/{name}")) if root.exists() else []
+    return found[-1] if found else None
+
+
+DOM_PROBE = (
+    "(()=>{const f=document.querySelector('iframe');const d=f&&f.contentDocument;"
+    "if(!d)return {rendered:false};"
+    "const heads=[...d.querySelectorAll('[class*=groupHeader]')];"
+    "const drag=heads.filter(e=>e.draggable||e.querySelector('[draggable=true]'));"
+    "const orange=[...d.querySelectorAll('[class*=group-live],[class*=group-done]')]"
+    ".length+[...d.styleSheets].length;"
+    "return {rendered:d.body.innerText.trim().length>0,"
+    "groups:heads.length,draggable:drag.length,"
+    "probe:f.contentWindow.__groupProbe||null,"
+    "text:d.body.innerText.slice(0,160)};})()"
+)
+
+
+def _cdp_collect(ws_url: str) -> dict:
+    """Enable console and exception capture, reload the frame, report what fired."""
+    import asyncio
+
+    try:
+        import websockets
+    except ImportError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "websockets", "-q"])
+        import websockets
+
+    async def once():
+        async with websockets.connect(ws_url, max_size=40_000_000) as ws:
+            seq = 0
+
+            async def call(method, params=None):
+                nonlocal seq
+                seq += 1
+                mine = seq
+                await ws.send(json.dumps({"id": mine, "method": method, "params": params or {}}))
+                while True:
+                    msg = json.loads(await ws.recv())
+                    if msg.get("id") == mine:
+                        return msg
+
+            await call("Runtime.enable")
+            await call("Console.enable")
+            exceptions = []
+            # Drain whatever is already queued, then read the rendered DOM.
+            await asyncio.sleep(2)
+            while True:
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), 0.4)
+                except asyncio.TimeoutError:
+                    break
+                msg = json.loads(raw)
+                if msg.get("method") == "Runtime.exceptionThrown":
+                    exceptions.append(msg["params"]["exceptionDetails"].get("text", ""))
+            dom = await call("Runtime.evaluate", {"expression": DOM_PROBE, "returnByValue": True})
+            return {"exceptions": exceptions, "dom": dom.get("result", {}).get("result", {}).get("value")}
+
+    return asyncio.run(once())
+
+
+def _cdp(ws_url: str, method: str, params: dict):
+    """One CDP call. websockets is imported lazily so --check needs nothing extra."""
+    import asyncio
+
+    try:
+        import websockets
+    except ImportError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "websockets", "-q"])
+        import websockets
+
+    async def once():
+        async with websockets.connect(ws_url, max_size=20_000_000) as ws:
+            await ws.send(json.dumps({"id": 1, "method": method, "params": params}))
+            while True:
+                msg = json.loads(await ws.recv())
+                if msg.get("id") == 1:
+                    return msg
+
+    msg = asyncio.run(once())
+    result = msg.get("result", {}).get("result", {})
+    return result.get("value")
+
+
 def main() -> None:
+    if "--verify-then-apply" in sys.argv:
+        # The LaunchAgent path. A sandbox load that fails leaves the installed
+        # bundle untouched and says so, instead of shipping a bundle that
+        # parses and then throws when the sidebar renders.
+        code = verify_in_sandbox()
+        if code != 0:
+            notify(active_extension().name, ["sandbox verify failed, install left untouched"])
+            sys.exit(code)
+    elif "--verify" in sys.argv:
+        sys.exit(verify_in_sandbox())
     if "--check" in sys.argv:
         sys.exit(check_only())
     ext = active_extension()

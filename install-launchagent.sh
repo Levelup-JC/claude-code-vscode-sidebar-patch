@@ -20,6 +20,7 @@ cat > "$PLIST" <<PLIST_EOF
   <array>
     <string>$PY</string>
     <string>$HERE/reapply.py</string>
+    <string>--verify-then-apply</string>
   </array>
   <key>WatchPaths</key>
   <array>

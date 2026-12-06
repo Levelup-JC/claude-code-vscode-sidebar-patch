@@ -38,10 +38,14 @@ cd claude-code-vscode-sidebar-patch
 # 1. See which sub-patches match. Writes nothing.
 python3 reapply.py --check
 
-# 2. Apply.
+# 2. Load the result in a throwaway VS Code window. Writes only under /tmp.
+python3 reapply.py --verify
+
+# 3. Apply to the installed extension.
 python3 reapply.py
 
-# 3. Optional: re-apply at login and whenever the extension updates.
+# 4. Optional: re-apply at login and whenever the extension updates.
+#    The agent runs --verify first and skips the install when that fails.
 ./install-launchagent.sh
 ```
 
@@ -54,7 +58,10 @@ For the `/handoff` command, copy `optional/handoff.md` to `~/.claude/commands/`.
 The Marketplace build is minified and replaced on every update. The patch finds its places by structure, not by the minified names.
 
 - Each sub-patch stands alone. An anchor that moved is skipped and named. The rest still apply.
-- The whole result is parsed with `node --check` in memory. Nothing is written unless that passes.
+- The whole result is parsed with `node --check` in memory. Nothing is written unless that passes. `node --check` only proves the file parses. A name that exists somewhere in the bundle but not in the function that uses it still parses, and throws `ReferenceError` when the sidebar renders. `--verify` is what catches that.
+- `python3 reapply.py --ext-dir <dir>` patches that unpacked extension instead of the one `extensions.json` has enabled.
+- `python3 reapply.py --verify` copies the pristine bundle into `/tmp/vsc-test`, patches the copy, and opens it in a VS Code window with its own `--user-data-dir` and `--extensions-dir`. It reads the extension host log and the webview console, renders two fake groups through the patched renderer, and prints `PASS` or `FAIL`. It then kills only the window it started. The installed extension is not touched.
+- The LaunchAgent runs `reapply.py --verify-then-apply`. A failed verify leaves the installed bundle as it is and posts a notification.
 - `python3 reapply.py --check` does the matching and the syntax check, and writes nothing. It prints one `OK` or `FAIL` line per sub-patch.
 - A skipped sub-patch raises a macOS notification with the extension version and the sub-patch name.
 - A run that finishes copies the group tree to `~/.config/claude-vscode-group-patch/groups-snapshot.json`, keyed by working directory, with a timestamp, keeping the last few copies. When a group is read back without its `parentId`, or missing a session it used to hold, only the missing piece is filled in. Later edits are left as they are.
