@@ -524,8 +524,8 @@ def webview_helpers(d: dict[str, str]) -> str:
         f"onFinishRename:(He)=>{d['finish']}({grp}.id,He),onCancelRename:()=>{d['cancel']}(null),"
         + session_drag +
         f"gDraggable:{ren}!=={grp}.id,"
-        f"onDragStart:(He)=>gStart(He,{grp}.id),"
-        "onDragEnd:()=>{gDragState.drag=null,gDragState.skip=!0,setTimeout(()=>{gDragState.skip=!1},50)},"
+        f"gDragStart:(He)=>gStart(He,{grp}.id),"
+        "gDragEnd:()=>{gDragState.drag=null,gDragState.skip=!0,setTimeout(()=>{gDragState.skip=!1},50)},"
         f"gActivity:gTone([...{itm},...extra])}})}}"
         f"function gRows(rows){{let top=rows.filter(({{group:gGrp}})=>!gGrp.parentId||!rows.some((r)=>r.group.id===gGrp.parentId)),"
         "kids=(id)=>rows.filter(({group:gGrp})=>gGrp.parentId===id);"
@@ -1030,8 +1030,19 @@ WEBVIEW_STEPS = [
 ]
 
 
+def pristine_text(path: Path) -> tuple[str, str]:
+    """Return (pristine, current) text. Patching always starts from the
+    .bak-before-group-patch copy, so a repaired sub-patch replaces an older
+    patched copy instead of being skipped as already present."""
+    current = path.read_text(encoding="utf-8")
+    bak = path.with_name(path.name + ".bak-before-group-patch")
+    if bak.exists():
+        return bak.read_text(encoding="utf-8"), current
+    return current, current
+
+
 def patch_js(js_path: Path) -> tuple[str, list[tuple[str, str]]]:
-    text = js_path.read_text(encoding="utf-8")
+    text, current = pristine_text(js_path)
     if JS_MARKER in text and V2_MARKER not in text:
         raise PatchError(
             "this bundle carries an older patch (no v2 marker). Restore the pristine "
@@ -1045,6 +1056,8 @@ def patch_js(js_path: Path) -> tuple[str, list[tuple[str, str]]]:
         return ("js already patched (v2)" if V2_MARKER in text else "js unchanged"), rows
     updated = updated.replace(V2_MARKER, "", 1)
     updated = V2_MARKER + updated
+    if updated == current:
+        return "js already patched (v2)", rows
     write_js(js_path, updated)
     return "js patched (v2)", rows
 
@@ -1162,9 +1175,9 @@ def host_steps(text: str) -> list[tuple[str, object]]:
 
 
 def patch_host(path: Path) -> tuple[str, list[tuple[str, str]]]:
-    text = path.read_text(encoding="utf-8")
+    text, current = pristine_text(path)
     updated, rows = apply_named(text, host_steps(text))
-    if updated == text:
+    if updated == current:
         return "host already patched", rows
     write_js(path, updated)
     return "host patched", rows
@@ -1722,12 +1735,20 @@ DRAG_JS = r'''
     const r = dst.getBoundingClientRect();
     const y = where === 'before' ? r.top + 1 : where === 'after' ? r.bottom - 1 : r.top + r.height / 2;
     let err = '';
-    try { start({preventDefault(){}, stopPropagation(){}, dataTransfer: dt}, idOf[from]); }
+    // Real DragEvents go through the button's React props, so a prop the
+    // header component never reads (the 2026-12-06 onDragStart bug) fails here.
+    const fire = (el, type) => {
+      const ev = new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer: dt, clientY: y});
+      el.dispatchEvent(ev);
+      return ev;
+    };
+    try { fire(src, 'dragstart'); fire(dst, 'dragenter'); }
     catch (e) { err = 'start ' + e; }
-    try { over({preventDefault(){}, stopPropagation(){}, dataTransfer: dt, currentTarget: dst, clientY: y}, idOf[to]); }
+    if (!dt.types.includes('application/x-claude-code-group')) err += ' dragstart set no group data';
+    try { if (!fire(dst, 'dragover').defaultPrevented) err += ' dragover not accepted'; }
     catch (e) { err += ' over ' + e; }
     const mark = dst.className;
-    try { drop({preventDefault(){}, stopPropagation(){}, dataTransfer: dt, currentTarget: dst, clientY: y}, idOf[to]); }
+    try { fire(dst, 'drop'); fire(src, 'dragend'); }
     catch (e) { err += ' drop ' + e; }
     out.marks.push({where, y, top: r.top, h: r.height, mark, err, types: [...dt.types]});
   }
