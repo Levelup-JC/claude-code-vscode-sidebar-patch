@@ -66,13 +66,34 @@ The Marketplace build is minified and replaced on every update. The patch finds 
 - A skipped sub-patch raises a macOS notification with the extension version and the sub-patch name.
 - A run that finishes copies the group tree to `~/.config/claude-vscode-group-patch/groups-snapshot.json`, keyed by working directory, with a timestamp, keeping the last few copies. When a group is read back without its `parentId`, or missing a session it used to hold, only the missing piece is filled in. Later edits are left as they are.
 - The first write of a file is backed up as `*.bak-before-group-patch`.
-- Running the script again is safe. Work that is already present is skipped.
+- Running the script again is safe. Patching always starts from the `*.bak-before-group-patch` copy, so a repaired sub-patch replaces an older patched copy instead of being skipped. The file is written only when the result differs from what is installed.
 
 An extension update replaces the bundle. The LaunchAgent installed by `install-launchagent.sh` runs the script again when `extensions.json` changes. The log is `~/Library/Logs/claude-code-sidebar-patch.log`. The agent puts `~/.local/node/bin` on `PATH`, because launchd starts with a short one and `node --check` needs node.
 
 ## After an update
 
 Run `python3 reapply.py --check`. A `FAIL` line names the sub-patch whose anchor moved. Drag and nesting live in `webview groups`. The hierarchy itself lives in `webview schema`, `webview parent push`, `host schema`, `host parent store` and `host snapshot`. Fix that anchor. Do not copy an old `*.bak-before-group-patch` over the new bundle. The stock build drops `parentId` while the patch is absent, which flattens the tree. Once the patch is back, the read path fills the missing parents and sessions from the snapshot and from the `sessionGroupParents` copy in globalState.
+
+## Known pitfalls
+
+Each of these broke the sidebar once. The script now guards against all of them. Check this list before you trust a `done`.
+
+| Symptom | Cause | Guard |
+| --- | --- | --- |
+| After an update, groups go flat and drag into a group is gone. The log says `BLOCKED: group list render not found`. | 2.1.336 wrapped each group in its own div and moved the drag handlers into `ws({kind:"group"})`. The old anchor no longer matched, so nothing was patched. | Every sub-patch stands alone and is matched by structure. A miss is named in `--check` and in a notification. The rest still apply. |
+| The extension no longer loads after a Reload Window. The session list is blank. | The generated group renderer called `g(div, ...)`: wrong element factory, unquoted tag. It parses, so `node --check` passed, then threw `ReferenceError: div is not defined` on render. | `--verify` loads the patched copy in a throwaway VS Code window and fails on any webview exception. The LaunchAgent only patches the installed copy after `--verify` passes. |
+| Sessions drag into groups, but a group will not drop onto another group. | The header component only spreads its `drop` prop onto the button. Handlers passed beside it were ignored, and upstream `onDragOver` only accepts the session MIME type, so the drop was refused. | Group handlers live inside `drop` and fall back to upstream for session drags. |
+| A fix is committed and `done` is printed, but the installed extension still behaves the old way. | The installed bundle already carried an older patch. The steps saw their markers and skipped, so the repaired code never landed. | Patching starts from the pristine `.bak` copy every time. After applying, grep the installed `webview/index.js` for the change you expect. |
+| A group still will not drag, though every handler tests fine. | `gHead` passed `onDragStart`/`onDragEnd`, but the header component reads `gDragStart`/`gDragEnd`. The drag never set the group drag state. Calling the handlers directly in a test skipped the props, so the test passed. | `--verify` dispatches real `DragEvent`s on the header buttons, so the props are exercised. |
+
+After any update, the order is:
+
+1. `python3 reapply.py --check`. Every line should be `OK`.
+2. `python3 reapply.py --verify`. It must print `PASS`.
+3. `python3 reapply.py`, then Reload Window.
+4. Try by hand: group colour, two levels, drag a session into a group, drag a group onto the middle of another group.
+
+The LaunchAgent runs steps 1 to 3 on its own. Step 4 is yours. Note that `--verify` opens a VS Code window for about a minute and closes it.
 
 ## Undo
 
