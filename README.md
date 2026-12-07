@@ -1,3 +1,5 @@
+![Claude Code Sidebar Patch](assets/cover.png)
+
 # Claude Code sidebar patch for VS Code
 
 Local changes to the Claude Code extension (`anthropic.claude-code`) sidebar: group rows in their own color, drag to reorder, two levels of nesting, a model remembered per session, and a prompt to open a new thread when the context is half full.
@@ -117,4 +119,5 @@ install-launchagent.sh     installs the LaunchAgent that re-runs it
 optional/handoff.md        the optional /handoff command
 docs/HANDOVER.md           what changed and why
 assets/sidebar-preview.png a drawn preview, with made-up names
+assets/cover.png           README cover, AI-generated illustration
 ```
